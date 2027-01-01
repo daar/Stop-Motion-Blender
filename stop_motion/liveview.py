@@ -7,6 +7,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty
 from bpy.types import Operator, Panel, PropertyGroup
 from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix
 
 from . import feed as feed_module
 
@@ -22,10 +23,14 @@ class Runtime:
     texture_serial = -1
     seen_serial = -1
     shader = None
+    offscreen = None
+    picture_valid = False
     draw_handle = None
     devices = []
     modes = {}
     enum_cache = {}  # keeps python references to the dynamic enum strings
+    compose = None  # function(context, rect) drawing the picture, set by view.py
+    overlays = []  # functions(context, rect) drawn on top of the picture
 
 
 rt = Runtime
@@ -127,20 +132,27 @@ def connect(context):
         error = new_feed.error or "The camera did not deliver any image"
         new_feed.stop()
         return error
+    attach_feed(context, new_feed)
+    return None
+
+
+def attach_feed(context, new_feed):
+    """Make `new_feed` (anything with the interface of feed.Feed) the live view."""
     rt.feed = new_feed
     rt.error = ""
+    rt.texture = None
     rt.texture_serial = -1
-    view_image(width, height)
+    view_image(new_feed.width, new_feed.height)
     show_view(context)
     if not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=TICK)
-    return None
 
 
 def disconnect():
     if rt.feed is not None:
         rt.feed.stop()
         rt.feed = None
+    rt.picture_valid = False
     rt.texture = None
     rt.texture_serial = -1
     if bpy.app.timers.is_registered(tick):
@@ -150,6 +162,14 @@ def disconnect():
 
 def is_connected():
     return rt.feed is not None
+
+
+def view_poll(context):
+    """Shortcuts are only active in an Image Editor showing the stop motion view."""
+    space = context.space_data
+    if space is None or space.type != 'IMAGE_EDITOR':
+        return True
+    return space.image is not None and space.image.name == IMAGE_NAME
 
 
 def tick():
@@ -186,6 +206,7 @@ def get_shader():
         info = gpu.types.GPUShaderCreateInfo()
         info.push_constant('MAT4', "ModelViewProjectionMatrix")
         info.push_constant('FLOAT', "alpha")
+        info.push_constant('INT', "toLinear")
         info.sampler(0, 'FLOAT_2D', "image")
         info.vertex_in(0, 'VEC2', "pos")
         info.vertex_in(1, 'VEC2', "uv")
@@ -200,7 +221,11 @@ def get_shader():
             "}")
         info.fragment_source(
             "void main() {"
-            "  fragColor = vec4(texture(image, uvInterp).rgb, alpha);"
+            "  vec3 c = texture(image, uvInterp).rgb;"
+            "  if (toLinear != 0) {"
+            "    c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));"
+            "  }"
+            "  fragColor = vec4(c, alpha);"
             "}")
         rt.shader = gpu.shader.create_from_info(info)
     return rt.shader
@@ -214,22 +239,38 @@ def view_rect(context):
     return x0, y0, x1, y1
 
 
-def draw_texture(texture, rect, alpha=1.0):
+def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False):
+    """Draw a texture in `rect`. Frames are stored top row first, so they are
+    drawn flipped; `to_linear` converts sRGB values to the linear colours the
+    Image Editor expects."""
     x0, y0, x1, y1 = rect
     shader = get_shader()
-    # frames are stored top row first, so the texture is flipped here
+    uv = ((0, 1), (1, 1), (1, 0), (0, 0)) if flip else ((0, 0), (1, 0), (1, 1), (0, 1))
     batch = batch_for_shader(shader, 'TRI_FAN', {
         "pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
-        "uv": ((0, 1), (1, 1), (1, 0), (0, 0)),
+        "uv": uv,
     })
     gpu.state.blend_set('ALPHA' if alpha < 1.0 else 'NONE')
     shader.bind()
     shader.uniform_float("ModelViewProjectionMatrix",
                          gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix())
     shader.uniform_float("alpha", alpha)
+    shader.uniform_int("toLinear", 1 if to_linear else 0)
     shader.uniform_sampler("image", texture)
     batch.draw(shader)
     gpu.state.blend_set('NONE')
+
+
+UNIT_RECT = (0.0, 0.0, 1.0, 1.0)
+# maps the unit square to the whole render target
+UNIT_PROJECTION = Matrix(((2, 0, 0, -1), (0, 2, 0, -1), (0, 0, 1, 0), (0, 0, 0, 1)))
+
+
+def get_offscreen(width, height):
+    if rt.offscreen is None or (rt.offscreen.width, rt.offscreen.height) != (width, height):
+        rt.offscreen = gpu.types.GPUOffScreen(width, height, format='RGBA8')
+        rt.picture_valid = False
+    return rt.offscreen
 
 
 def live_texture():
@@ -243,14 +284,49 @@ def live_texture():
     return rt.texture
 
 
+def compose_live(context, rect):
+    texture = live_texture()
+    if texture is None:
+        return False
+    draw_texture(texture, rect)
+    return True
+
+
 def draw():
     context = bpy.context
     space = context.space_data
     if space is None or space.image is None or space.image.name != IMAGE_NAME:
         return
-    texture = live_texture()
-    if texture is not None:
-        draw_texture(texture, view_rect(context))
+    # The picture is first composed in an off-screen buffer at camera
+    # resolution, where all blending happens on the sRGB values of the
+    # frames. The result is then drawn in the editor in one go.
+    width, height = space.image.size
+    offscreen = get_offscreen(max(1, width), max(1, height))
+    compose = rt.compose or compose_live
+    framebuffer = gpu.state.active_framebuffer_get()
+    viewport = gpu.state.viewport_get()
+    depth_test = gpu.state.depth_test_get()
+    offscreen.bind()
+    try:
+        # the editor draws with a depth test, which the buffer has no use for
+        gpu.state.depth_test_set('NONE')
+        with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+            gpu.matrix.load_identity()
+            gpu.matrix.load_projection_matrix(UNIT_PROJECTION)
+            drawn = compose(context, UNIT_RECT)
+    finally:
+        offscreen.unbind()
+        framebuffer.bind()
+        gpu.state.viewport_set(*viewport)
+        gpu.state.depth_test_set(depth_test)
+    rect = view_rect(context)
+    # when nothing could be drawn (a frame that is still being decoded) the
+    # previous picture stays, which avoids flicker
+    rt.picture_valid = rt.picture_valid or drawn
+    if rt.picture_valid:
+        draw_texture(offscreen.texture_color, rect, flip=False, to_linear=True)
+    for overlay in rt.overlays:
+        overlay(context, rect)
 
 
 # ------------------------------------------------------------------------
@@ -345,6 +421,7 @@ def unregister():
         bpy.types.SpaceImageEditor.draw_handler_remove(rt.draw_handle, 'WINDOW')
         rt.draw_handle = None
     rt.shader = None
+    rt.offscreen = None
     del bpy.types.Scene.sm_camera
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

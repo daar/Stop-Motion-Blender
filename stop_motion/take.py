@@ -18,6 +18,7 @@ STRIP_NAME = "Stop Motion Take"
 DELETED_DIR = "deleted"
 EXTENSIONS = {'PNG': ".png", 'JPEG': ".jpg"}
 CACHE_BYTES = 1024 ** 3  # decoded frames kept in memory
+LOAD_INTERVAL = 0.02
 
 
 class Runtime:
@@ -94,13 +95,15 @@ def frame_array(scene, index):
     path = frame_path(scene, frames[index])
     array = rt.arrays.get(path)
     if array is None:
-        rt.pending.add(path)
-        if not bpy.app.timers.is_registered(load_pending):
-            bpy.app.timers.register(load_pending, first_interval=0.0)
+        rt.pending.add(path)  # picked up by the load_pending timer
     return array
 
 
 def load_pending():
+    """Timer that decodes the frames the view asked for. Decoding creates
+    image datablocks, which is not allowed while drawing, hence the timer."""
+    if not rt.pending:
+        return LOAD_INTERVAL
     while rt.pending:
         path = rt.pending.pop()
         if path in rt.arrays or not os.path.exists(path):
@@ -112,7 +115,7 @@ def load_pending():
         if array is not None:
             cache_put(path, array)
     liveview.tag_redraw()
-    return None
+    return LOAD_INTERVAL
 
 
 # ------------------------------------------------------------------------
@@ -325,6 +328,10 @@ class SM_OT_capture(Operator):
     bl_label = "Capture Frame"
     bl_options = {'REGISTER'}
 
+    @classmethod
+    def poll(cls, context):
+        return liveview.view_poll(context)
+
     def execute(self, context):
         scene = context.scene
         take = scene.sm_take
@@ -532,6 +539,7 @@ def register():
     bpy.types.Scene.sm_take = PointerProperty(type=SMTake)
     bpy.app.handlers.frame_change_post.append(on_frame_change)
     bpy.app.handlers.load_post.append(on_load)
+    bpy.app.timers.register(load_pending, first_interval=LOAD_INTERVAL, persistent=True)
 
 
 def unregister():
