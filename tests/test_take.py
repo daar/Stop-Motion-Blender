@@ -364,6 +364,68 @@ def real_feed_reports_bad_device():
     source.stop()
 
 
+@test
+def export_image_sequence():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    tk.frames[1].hold = 2
+    tk.cursor = 0
+    bpy.ops.stopmotion.delete()  # file names no longer start at 1
+    target = tempfile.mkdtemp(prefix="sm_test_take_")
+    ex = scene.sm_export
+    ex.sequence_directory = target
+    ex.sequence_prefix = "shot_"
+    ex.sequence_start = 101
+    assert bpy.ops.stopmotion.export_sequence() == {'FINISHED'}
+    assert sorted(os.listdir(target)) == ["shot_0101.png", "shot_0102.png", "shot_0103.png"]
+    colors = [tuple(take.load_frame(os.path.join(target, name))[0, 0, :3])
+              for name in sorted(os.listdir(target))]
+    assert colors == [GREEN, GREEN, BLUE], "take order, held frame repeated"
+    ex.sequence_directory = take.take_dir(scene)
+    try:
+        bpy.ops.stopmotion.export_sequence()
+    except RuntimeError as error:
+        assert "another directory" in str(error)
+    else:
+        raise AssertionError("exporting into the take directory must fail")
+
+
+@test
+def render_movie():
+    import json
+    import subprocess
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    scene.sm_take.frames[2].hold = 3
+    scene.render.fps = 12
+    movie = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "film.mp4")
+    scene.sm_export.movie_path = movie
+    assert bpy.ops.stopmotion.render_movie() == {'FINISHED'}
+    assert os.path.getsize(movie) > 0
+    if not shutil.which("ffprobe"):
+        return
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+         "stream=codec_name,width,height,nb_read_frames,r_frame_rate", "-of", "json", movie],
+        capture_output=True, text=True).stdout)["streams"][0]
+    assert probe["codec_name"] == "h264", probe
+    assert (probe["width"], probe["height"]) == (64, 48), probe
+    assert int(probe["nb_read_frames"]) == 5, "3 pictures, the last held 3 frames: %s" % probe
+    assert probe["r_frame_rate"] == "12/1", probe
+    # the middle of the film is the second picture
+    frame = subprocess.run(["ffmpeg", "-v", "error", "-i", movie, "-vf", "select=eq(n\\,1)",
+                            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           capture_output=True).stdout
+    check_color(frame[:3], GREEN, "second frame of the movie", tolerance=12)
+
+
 V4L2_OUTPUT = """
 User Controls
 

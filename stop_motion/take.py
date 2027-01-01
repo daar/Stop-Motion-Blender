@@ -41,12 +41,16 @@ rt = Runtime
 #    files
 # ------------------------------------------------------------------------
 
+def resolve_path(path):
+    """Absolute version of a path. '//' paths are relative to the .blend
+    file; as long as that is not saved they go to the temp directory."""
+    if path.startswith("//") and not bpy.data.is_saved:
+        return os.path.join(tempfile.gettempdir(), path[2:])
+    return bpy.path.abspath(path)
+
+
 def take_dir(scene):
-    directory = scene.sm_take.directory
-    if directory.startswith("//") and not bpy.data.is_saved:
-        # relative to a .blend that does not exist yet
-        return os.path.join(tempfile.gettempdir(), "stop_motion", directory[2:])
-    return bpy.path.abspath(directory)
+    return resolve_path(scene.sm_take.directory)
 
 
 def frame_path(scene, frame):
@@ -349,6 +353,14 @@ def match_render_settings(scene, array):
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
+    # Camera footage is finished picture: show and render it as it is. The
+    # default view transform (AgX) is meant for 3D renders and would
+    # desaturate it.
+    try:
+        scene.view_settings.view_transform = 'Standard'
+        scene.view_settings.look = 'None'
+    except TypeError:  # a custom colour configuration without these names
+        pass
 
 
 def capture_frame(scene):
