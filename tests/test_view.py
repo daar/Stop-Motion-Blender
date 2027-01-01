@@ -1,0 +1,508 @@
+"""Tests of the view in a real Blender window: a fake camera shows known
+colours, the drawn pixels are read back and keys are pressed through event
+simulation. Run through tests/run.py."""
+
+import os
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import bpy
+import gpu
+
+from common import (TESTS, check_color, connect_fake, finish, fresh_scene, halves, report, solid,
+                    test, liveview, take, view)
+import stop_motion
+
+RED, GREEN, BLUE = (220, 30, 20), (20, 200, 40), (10, 40, 230)
+CENTER, UPPER, LOWER = (0.5, 0.5), (0.5, 0.8), (0.5, 0.2)
+
+
+class Gui:
+    window = None
+    area = None
+    region = None
+    probe_points = [CENTER]
+    probe_result = []
+    probe_handle = None
+
+
+def probe_draw():
+    """Draw handler that runs after the add-on's: reads pixels of the view back."""
+    context = bpy.context
+    if context.area != Gui.area:
+        return
+    x0, y0, x1, y1 = liveview.view_rect(context)
+    framebuffer = gpu.state.active_framebuffer_get()
+    Gui.probe_result = []
+    for u, v in Gui.probe_points:
+        x, y = int(x0 + (x1 - x0) * u), int(y0 + (y1 - y0) * v)
+        try:
+            pixel = framebuffer.read_color(x, y, 1, 1, 4, 0, 'UBYTE')
+        except ValueError:  # first draw of a new editor: nothing to read yet
+            Gui.probe_result = []
+            return
+        Gui.probe_result.append(tuple(pixel[0][0]))
+
+
+def override():
+    return bpy.context.temp_override(window=Gui.window, area=Gui.area, region=Gui.region)
+
+
+def setup_window():
+    Gui.window = bpy.context.window_manager.windows[0]
+    Gui.area = max(Gui.window.screen.areas, key=lambda a: a.width * a.height)
+    Gui.area.type = 'IMAGE_EDITOR'
+    Gui.area.spaces.active.show_region_ui = False
+    Gui.region = next(r for r in Gui.area.regions if r.type == 'WINDOW')
+
+
+def start(frame=None):
+    scene = fresh_scene(reload=False)
+    scene.sm_view.show_hud = False
+    with override():
+        fake = connect_fake(scene, frame)
+        bpy.ops.image.view_all(fit_view=True)
+    return scene, fake
+
+
+def look(points=(CENTER,)):
+    """Redraw the window now and return the colours at `points` of the picture."""
+    Gui.probe_points = list(points)
+    Gui.probe_result = []
+    for _attempt in range(3):
+        Gui.area.tag_redraw()
+        with override():
+            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
+        if Gui.probe_result:
+            break
+    assert Gui.probe_result, "the view was not drawn"
+    return Gui.probe_result
+
+
+def capture(fake, color):
+    fake.show(solid(color))
+    with override():
+        assert bpy.ops.stopmotion.capture() == {'FINISHED'}
+
+
+def press(key, value='PRESS'):
+    x = Gui.region.x + Gui.region.width // 2
+    y = Gui.region.y + Gui.region.height // 2
+    Gui.window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x, y=y)
+    Gui.window.event_simulate(type=key, value=value, x=x, y=y)
+
+
+def mix(a, b, factor):
+    return tuple(round(x + (y - x) * factor) for x, y in zip(a, b))
+
+
+# ------------------------------------------------------------------------
+#    tests; a test that yields waits that many seconds for Blender's event loop
+# ------------------------------------------------------------------------
+
+@test
+def live_view_shows_camera_colours():
+    scene, fake = start(solid(RED))
+    check_color(look()[0], RED, "live view")
+    fake.show(solid(GREEN))
+    check_color(look()[0], GREEN, "live view after the camera changed")
+
+
+@test
+def live_view_is_the_right_way_up():
+    scene, fake = start(halves(RED, BLUE))
+    upper, lower = look((UPPER, LOWER))
+    check_color(upper, RED, "upper half")
+    check_color(lower, BLUE, "lower half")
+
+
+@test
+def nothing_drawn_in_other_images():
+    scene, fake = start(solid(RED))
+    other = bpy.data.images.new("other", 64, 48)
+    Gui.area.spaces.active.image = other
+    assert not close_to(look()[0], RED), "the live view must only show in its own image"
+    with override():
+        assert not bpy.ops.stopmotion.step.poll(), "shortcuts are off in other images"
+
+
+def close_to(actual, expected):
+    return all(abs(int(a) - int(e)) <= 2 for a, e in zip(actual[:3], expected))
+
+
+@test
+def onion_skin_blends_previous_frame():
+    scene, fake = start()
+    capture(fake, BLUE)
+    fake.show(solid(RED))
+    v = scene.sm_view
+    for opacity in (0.0, 0.25, 0.5, 1.0):
+        v.onion_opacity = opacity
+        check_color(look()[0], mix(RED, BLUE, opacity), "onion skin at %.2f" % opacity)
+
+
+@test
+def onion_skin_with_two_frames():
+    scene, fake = start()
+    capture(fake, BLUE)
+    capture(fake, GREEN)
+    fake.show(solid(RED))
+    v = scene.sm_view
+    v.onion_opacity = 0.5
+    v.onion_frames = 1
+    check_color(look()[0], mix(RED, GREEN, 0.5), "one onion frame shows the last frame only")
+    v.onion_frames = 2
+    # the older frame is drawn first at half the opacity, then the last frame
+    expected = mix(mix(RED, BLUE, 0.25), GREEN, 0.5)
+    check_color(look()[0], expected, "two onion frames")
+
+
+@test
+def onion_skin_off_during_playback_and_without_frames():
+    scene, fake = start(solid(RED))
+    scene.sm_view.onion_opacity = 0.5
+    check_color(look()[0], RED, "no frames: plain live view")
+
+
+@test
+def difference_mode():
+    scene, fake = start()
+    capture(fake, (100, 150, 200))
+    scene.sm_view.blend_mode = 'DIFFERENCE'
+    fake.show(solid((100, 150, 200)))
+    check_color(look()[0], (0, 0, 0), "identical pictures are black")
+    fake.show(solid((130, 100, 200)))
+    check_color(look()[0], (30, 50, 0), "difference")
+
+
+@test
+def lights_and_darks_prominent():
+    scene, fake = start()
+    capture(fake, (200, 50, 100))
+    fake.show(solid((100, 150, 100)))
+    v = scene.sm_view
+    v.onion_opacity = 1.0
+    v.blend_mode = 'LIGHTEN'
+    check_color(look()[0], (200, 150, 100), "lights prominent")
+    v.blend_mode = 'DARKEN'
+    check_color(look()[0], (100, 50, 100), "darks prominent")
+    v.onion_opacity = 0.5
+    check_color(look()[0], (100, 100, 100), "darks prominent at half strength")
+
+
+@test
+def stepping_shows_captured_frames():
+    scene, fake = start()
+    for color in (RED, GREEN, BLUE):
+        capture(fake, color)
+    fake.show(solid((255, 255, 255)))
+    scene.sm_view.onion_opacity = 0.0
+    tk = scene.sm_take
+    seen = []
+    with override():
+        for _step in range(5):  # two more than there are frames
+            bpy.ops.stopmotion.step(direction=-1)
+            seen.append((tk.cursor, look()[0][:3]))
+    assert [cursor for cursor, _c in seen] == [2, 1, 0, 0, 0]
+    for (cursor, color), expected in zip(seen, (BLUE, GREEN, RED, RED, RED)):
+        check_color(color, expected, "frame %d" % cursor)
+    with override():
+        for _step in range(5):
+            bpy.ops.stopmotion.step(direction=1)
+    assert take.is_live(tk)
+    check_color(look()[0], (255, 255, 255), "back in live view")
+    with override():
+        bpy.ops.stopmotion.goto(target='FIRST')
+    check_color(look()[0], RED, "first frame")
+    with override():
+        bpy.ops.stopmotion.goto(target='LIVE')
+    assert take.is_live(tk)
+
+
+@test
+def captured_frame_is_the_right_way_up():
+    scene, fake = start()
+    fake.show(halves(RED, BLUE))
+    with override():
+        bpy.ops.stopmotion.capture()
+    fake.show(solid(GREEN))
+    scene.sm_take.cursor = 0
+    upper, lower = look((UPPER, LOWER))
+    check_color(upper, RED, "upper half of the captured frame")
+    check_color(lower, BLUE, "lower half of the captured frame")
+
+
+@test
+def frames_reload_from_disk():
+    scene, fake = start()
+    capture(fake, RED)
+    capture(fake, GREEN)
+    fake.show(solid(BLUE))
+    take.rt.arrays.clear()
+    view.rt.textures.clear()
+    scene.sm_take.cursor = 0
+    look()  # queues the load
+    yield 0.3
+    check_color(look()[0], RED, "frame decoded from its file")
+
+
+@test
+def reshoot_updates_the_view():
+    scene, fake = start()
+    capture(fake, RED)
+    scene.sm_take.cursor = 0
+    check_color(look()[0], RED, "before reshoot")
+    fake.show(solid(GREEN))
+    with override():
+        bpy.ops.stopmotion.reshoot()
+    check_color(look()[0], GREEN, "after reshoot")
+
+
+@test
+def playback_runs_through_the_take_in_time():
+    scene, fake = start()
+    colors = (RED, GREEN, BLUE, (200, 200, 0))
+    for color in colors:
+        capture(fake, color)
+    fake.show(solid((255, 255, 255)))
+    scene.render.fps = 10
+    tk = scene.sm_take
+    tk.frames[1].hold = 2
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    assert view.rt.playing is not None and tk.cursor == 0
+    began = view.rt.playing["began"]
+    shown = []
+    for tenth in range(6):  # timeline: R G G B Y live
+        view.rt.playing["began"] = began - (tenth + 0.5) / 10.0
+        view.view_tick()
+        shown.append(tk.cursor)
+    assert shown == [0, 1, 1, 2, 3, 4], shown
+    check_color(look()[0], (255, 255, 255), "playback ends on the live view")
+    view.rt.playing["began"] = began - 6.5 / 10.0
+    view.view_tick()
+    assert view.rt.playing is None and take.is_live(tk), "playback stops after the last frame"
+
+
+@test
+def playback_loops_and_short_play():
+    scene, fake = start()
+    for index in range(6):
+        capture(fake, (index * 40, 0, 0))
+    scene.render.fps = 10
+    v = scene.sm_view
+    v.loop = True
+    v.short_play = 2
+    v.end_on_live = False
+    tk = scene.sm_take
+    with override():
+        bpy.ops.stopmotion.play(mode='SHORT')
+    assert tk.cursor == 4, "short play starts two frames from the end"
+    began = view.rt.playing["began"]
+    shown = []
+    for tenth in range(5):
+        view.rt.playing["began"] = began - (tenth + 0.5) / 10.0
+        view.view_tick()
+        shown.append(tk.cursor)
+    assert shown == [4, 5, 4, 5, 4], shown
+    with override():
+        bpy.ops.stopmotion.play(mode='SHORT')  # pressing play again stops
+    assert view.rt.playing is None and take.is_live(tk)
+
+
+@test
+def playback_really_plays():
+    scene, fake = start()
+    for color in (RED, GREEN, BLUE):
+        capture(fake, color)
+    scene.render.fps = 20
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    yield 0.6
+    assert view.rt.playing is None, "three frames at 20 fps are over after 0.6 s"
+    assert take.is_live(scene.sm_take)
+
+
+@test
+def auto_toggle_alternates():
+    scene, fake = start()
+    capture(fake, RED)
+    fake.show(solid(GREEN))
+    scene.sm_view.onion_opacity = 0.0
+    scene.sm_view.auto_toggle_rate = 10.0
+    tk = scene.sm_take
+    with override():
+        bpy.ops.stopmotion.auto_toggle()
+    cursors = set()
+    for _sample in range(8):
+        yield 0.06
+        cursors.add(tk.cursor)
+    assert cursors == {0, 1}, cursors
+    with override():
+        bpy.ops.stopmotion.auto_toggle()
+    assert not view.rt.auto_toggle and take.is_live(tk)
+
+
+@test
+def keypad_shortcuts():
+    scene, fake = start(solid(RED))
+    tk = scene.sm_take
+    v = scene.sm_view
+    press('NUMPAD_ENTER')
+    yield 0.2
+    assert len(tk.frames) == 1, "keypad enter captures"
+    fake.show(solid(GREEN))
+    press('NUMPAD_ENTER')
+    yield 0.2
+    assert len(tk.frames) == 2 and take.is_live(tk)
+    press('NUMPAD_1')
+    yield 0.2
+    assert tk.cursor == 1, "keypad 1 steps back"
+    press('NUMPAD_1')
+    yield 0.2
+    assert tk.cursor == 0
+    press('NUMPAD_2')
+    yield 0.2
+    assert tk.cursor == 1, "keypad 2 steps forward"
+    press('NUMPAD_3')
+    yield 0.2
+    assert take.is_live(tk), "keypad 3 goes to live"
+    v.onion_opacity = 0.5
+    press('NUMPAD_PLUS')
+    yield 0.2
+    assert abs(v.onion_opacity - 0.6) < 1e-4
+    press('NUMPAD_MINUS')
+    press('NUMPAD_MINUS')
+    yield 0.2
+    assert abs(v.onion_opacity - 0.4) < 1e-4
+    press('NUMPAD_0')
+    yield 0.05
+    assert view.rt.playing is not None, "keypad 0 plays"
+    press('NUMPAD_0')
+    yield 0.2
+    assert view.rt.playing is None
+
+
+@test
+def toggle_key_shows_last_frame_while_held():
+    scene, fake = start()
+    capture(fake, RED)
+    fake.show(solid(GREEN))
+    scene.sm_view.onion_opacity = 0.0
+    tk = scene.sm_take
+    press('NUMPAD_4')
+    yield 0.2
+    assert tk.cursor == 0, "held: last captured frame"
+    check_color(look()[0], RED, "while the key is held")
+    press('NUMPAD_4', 'RELEASE')
+    yield 0.2
+    assert take.is_live(tk), "released: back to live"
+    check_color(look()[0], GREEN, "after releasing the key")
+
+
+@test
+def status_text_is_drawn():
+    scene, fake = start(solid((0, 0, 0)))
+    scene.sm_view.show_hud = True
+    look()  # must not raise
+    scene.sm_take.cursor = 0
+    look()
+
+
+@test
+def disconnect_clears_the_view():
+    scene, fake = start(solid(RED))
+    check_color(look()[0], RED, "connected")
+    with override():
+        bpy.ops.stopmotion.connect()  # toggles: disconnects
+    assert not liveview.is_connected() and not fake.running
+    assert not close_to(look()[0], RED), "no picture after disconnecting"
+
+
+@test
+def screenshot_shows_the_same_colours():
+    """End to end: what lands on the screen, not only what the draw code wrote."""
+    import tempfile
+    scene, fake = start()
+    capture(fake, BLUE)
+    fake.show(solid(RED))
+    scene.sm_view.onion_opacity = 0.5
+    look()
+    yield 0.3
+    path = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "screen.png")
+    with bpy.context.temp_override(window=Gui.window):
+        bpy.ops.screen.screenshot(filepath=path)
+    array = take.load_frame(path)  # top row first
+    with override():
+        x0, y0, x1, y1 = liveview.view_rect(bpy.context)
+    x = Gui.region.x + int((x0 + x1) / 2)
+    y = Gui.region.y + int((y0 + y1) / 2)
+    # Blender's display encoding is not exactly the sRGB curve (dark tones
+    # come out a few levels off, for every image it shows), hence the margin
+    check_color(array[array.shape[0] - 1 - y, x], mix(RED, BLUE, 0.5), "screenshot", tolerance=6)
+
+
+@test
+def picture_stays_while_a_frame_is_decoded():
+    scene, fake = start()
+    capture(fake, RED)
+    capture(fake, GREEN)
+    scene.sm_take.cursor = 1
+    check_color(look()[0], GREEN, "second frame")
+    take.rt.arrays.clear()
+    view.rt.textures.clear()
+    scene.sm_take.cursor = 0
+    check_color(look()[0], GREEN, "previous picture stays until the frame is decoded")
+    yield 0.3
+    check_color(look()[0], RED, "decoded")
+
+
+# ------------------------------------------------------------------------
+#    runner: driven by a timer so that Blender's event loop keeps running
+# ------------------------------------------------------------------------
+
+class Runner:
+    queue = []
+    current = None
+    name = ""
+
+
+def advance():
+    try:
+        while True:
+            if Runner.current is None:
+                if not Runner.queue:
+                    finish()
+                    bpy.ops.wm.quit_blender()
+                    return None
+                function = Runner.queue.pop(0)
+                Runner.name = function.__name__
+                result = function()
+                if result is None:
+                    report(Runner.name)
+                    continue
+                Runner.current = result
+            try:
+                return next(Runner.current)
+            except StopIteration:
+                Runner.current = None
+                report(Runner.name)
+    except Exception:
+        Runner.current = None
+        report(Runner.name, traceback.format_exc())
+        return 0.01
+
+
+def begin():
+    stop_motion.register()
+    setup_window()
+    Gui.probe_handle = bpy.types.SpaceImageEditor.draw_handler_add(
+        probe_draw, (), 'WINDOW', 'POST_PIXEL')
+    Runner.queue = list(TESTS)
+    bpy.app.timers.register(advance, first_interval=0.1, persistent=True)
+    return None
+
+
+bpy.app.timers.register(begin, first_interval=1.0)

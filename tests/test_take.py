@@ -1,0 +1,283 @@
+"""Headless tests of the take logic. Run through tests/run.py."""
+
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import bpy
+import numpy as np
+
+from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
+                    test, liveview, take)
+from stop_motion import feed as feed_module
+
+RED, GREEN, BLUE, WHITE = (220, 30, 20), (20, 200, 40), (10, 40, 230), (250, 250, 250)
+
+
+def capture(scene, fake, color):
+    fake.show(solid(color))
+    assert bpy.ops.stopmotion.capture() == {'FINISHED'}
+
+
+def names(scene):
+    return [frame.name for frame in scene.sm_take.frames]
+
+
+def strip_files(scene):
+    strip = take.find_strip(scene)
+    return [element.filename for element in strip.elements] if strip else []
+
+
+def disk_color(scene, index):
+    array = take.load_frame(take.frame_path(scene, scene.sm_take.frames[index]))
+    return tuple(array[0, 0, :3])
+
+
+@test
+def capture_requires_camera():
+    scene = fresh_scene()
+    try:
+        bpy.ops.stopmotion.capture()
+    except RuntimeError as error:
+        assert "Connect the camera" in str(error)
+    else:
+        raise AssertionError("capturing without a camera must fail")
+    assert len(scene.sm_take.frames) == 0
+
+
+@test
+def capture_saves_exact_pixels():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    picture = halves(RED, BLUE)
+    picture[0, 0, :3] = (1, 2, 3)  # top left corner
+    fake.show(picture)
+    bpy.ops.stopmotion.capture()
+    path = take.frame_path(scene, scene.sm_take.frames[0])
+    assert os.path.exists(path) and path.endswith(".png")
+    take.rt.arrays.clear()
+    loaded = take.load_frame(path)
+    assert loaded.shape == picture.shape
+    assert np.array_equal(loaded[..., :3], picture[..., :3]), "PNG must be lossless and not flipped"
+
+
+@test
+def capture_jpeg():
+    scene = fresh_scene()
+    scene.sm_take.file_format = 'JPEG'
+    fake = connect_fake(scene)
+    capture(scene, fake, GREEN)
+    assert names(scene)[0].endswith(".jpg")
+    check_color(disk_color(scene, 0), GREEN, "jpeg colour", tolerance=6)
+
+
+@test
+def capture_appends_and_returns_to_live():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    assert len(tk.frames) == 3 and tk.cursor == 3 and take.is_live(tk)
+    assert [disk_color(scene, i) for i in range(3)] == [RED, GREEN, BLUE]
+    assert scene.frame_end == 3 and scene.frame_current == 4
+    assert strip_files(scene) == names(scene)
+    assert (scene.render.resolution_x, scene.render.resolution_y) == (fake.width, fake.height)
+
+
+@test
+def averaging_reduces_noise():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    fake.queue = [solid((100, 100, 100)), solid((110, 100, 100)), solid((120, 100, 100)),
+                  solid((130, 100, 100))]
+    scene.sm_take.average = 4
+    bpy.ops.stopmotion.capture()
+    check_color(disk_color(scene, 0), (115, 100, 100), "mean of four frames", tolerance=1)
+
+
+@test
+def hold_extends_timeline():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    tk.frames[1].hold = 3
+    a, b, c = names(scene)
+    assert strip_files(scene) == [a, b, b, b, c]
+    assert scene.frame_end == 5
+    assert [take.timeline_to_index(tk, f) for f in range(1, 7)] == [0, 1, 1, 1, 2, 3]
+    assert [take.index_to_timeline(tk, i) for i in range(4)] == [1, 2, 5, 6]
+
+
+@test
+def shoot_on_twos():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    scene.sm_take.default_hold = 2
+    capture(scene, fake, RED)
+    capture(scene, fake, GREEN)
+    a, b = names(scene)
+    assert strip_files(scene) == [a, a, b, b] and scene.frame_end == 4
+
+
+@test
+def timeline_and_cursor_follow_each_other():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    tk.cursor = 1
+    assert scene.frame_current == 2
+    scene.frame_set(3)
+    assert tk.cursor == 2
+    scene.frame_set(4)
+    assert take.is_live(tk)
+
+
+@test
+def reshoot_replaces_frame():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    old = names(scene)[1]
+    tk.cursor = 1
+    fake.show(solid(WHITE))
+    assert bpy.ops.stopmotion.reshoot() == {'FINISHED'}
+    assert len(tk.frames) == 3 and tk.cursor == 1
+    assert [disk_color(scene, i) for i in range(3)] == [RED, WHITE, BLUE]
+    directory = take.take_dir(scene)
+    assert not os.path.exists(os.path.join(directory, old))
+    assert os.path.exists(os.path.join(directory, "deleted", old))
+    assert strip_files(scene) == names(scene)
+    tk.cursor = 3
+    assert not bpy.ops.stopmotion.reshoot.poll(), "nothing to reshoot in live view"
+
+
+@test
+def delete_and_restore():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    original = names(scene)
+    tk.frames[1].hold = 2
+    tk.cursor = 1
+    bpy.ops.stopmotion.delete()
+    assert names(scene) == [original[0], original[2]] and tk.cursor == 1
+    tk.cursor = len(tk.frames)
+    bpy.ops.stopmotion.delete()  # in live view: deletes the last frame
+    assert names(scene) == [original[0]] and take.is_live(tk)
+    assert strip_files(scene) == names(scene) and scene.frame_end == 1
+    bpy.ops.stopmotion.restore()
+    bpy.ops.stopmotion.restore()
+    assert names(scene) == original
+    assert tk.frames[1].hold == 2
+    assert [disk_color(scene, i) for i in range(3)] == [RED, GREEN, BLUE]
+    assert not bpy.ops.stopmotion.restore.poll()
+    assert scene.frame_end == 4
+
+
+@test
+def delete_everything():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, RED)
+    bpy.ops.stopmotion.delete()
+    assert len(scene.sm_take.frames) == 0 and take.find_strip(scene) is None
+    assert not bpy.ops.stopmotion.delete.poll()
+    capture(scene, fake, GREEN)  # and the take still works afterwards
+    assert len(scene.sm_take.frames) == 1 and len(strip_files(scene)) == 1
+
+
+@test
+def scan_directory():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    original = names(scene)
+    scene.sm_take.frames.clear()
+    bpy.ops.stopmotion.scan()
+    assert names(scene) == original and strip_files(scene) == original
+    assert take.is_live(scene.sm_take)
+
+
+@test
+def frames_load_from_disk_on_demand():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, RED)
+    take.rt.arrays.clear()
+    assert take.frame_array(scene, 0) is None  # not decoded yet, load is queued
+    take.load_pending()
+    check_color(take.frame_array(scene, 0)[0, 0], RED, "decoded frame")
+    assert take.frame_array(scene, 5) is None
+
+
+@test
+def unsaved_file_uses_temp_directory():
+    scene = fresh_scene()
+    scene.sm_take.directory = "//stop_motion/take_01/"
+    assert not take.take_dir(scene).startswith("//")
+    assert os.path.isabs(take.take_dir(scene))
+
+
+@test
+def feed_failure_disconnects():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    fake.error = "camera unplugged"
+    fake.running = False
+    liveview.tick()
+    assert not liveview.is_connected() and liveview.rt.error == "camera unplugged"
+
+
+@test
+def real_feed_test_pattern():
+    """The real ffmpeg reader, on the generated test pattern."""
+    if not shutil.which("ffmpeg"):
+        print("        (skipped: ffmpeg not installed)")
+        return
+    source = feed_module.Feed('TEST', '', 320, 240, 30)
+    assert source.start(), source.error
+    try:
+        frames = source.wait_frames(3, timeout=10.0)
+        assert len(frames) == 3 and frames[0].shape == (240, 320, 4)
+        assert not np.array_equal(frames[0], frames[2]), "the pattern moves"
+        flipped = feed_module.Feed('TEST', '', 320, 240, 30, flip_v=True)
+        assert "vflip" in " ".join(flipped._command())
+    finally:
+        source.stop()
+    assert not source.running
+
+
+@test
+def real_feed_reports_bad_device():
+    if not shutil.which("ffmpeg"):
+        return
+    source = feed_module.Feed('V4L2', '/dev/video_does_not_exist', 320, 240, 30)
+    source.start()
+    assert source.wait_frames(1, timeout=10.0) == []
+    assert source.error
+    source.stop()
+
+
+@test
+def unregister_and_register_again():
+    import stop_motion
+    fresh_scene()
+    stop_motion.unregister()
+    assert not hasattr(bpy.types.Scene, "sm_take")
+    stop_motion.register()
+    assert hasattr(bpy.types.Scene, "sm_take")
+
+
+run_sync()
