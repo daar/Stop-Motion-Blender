@@ -89,6 +89,24 @@ def get_clip(scene):
     return clip, None
 
 
+@bpy.app.handlers.persistent
+def show_background_in_range(scene, _depsgraph=None):
+    """A clip behind the camera is drawn in magenta on frames it does not
+    have, like the frame that is shot next: hide it there."""
+    clip = find_clip()
+    if clip is None:
+        return
+    take = getattr(scene, "sm_take", None)
+    if take is None:
+        return
+    inside = 1 <= scene.frame_current <= take_module.total_length(take)
+    for camera in bpy.data.cameras:
+        for background in camera.background_images:
+            if background.source == 'MOVIE_CLIP' and background.clip == clip \
+                    and background.show_background_image != inside:
+                background.show_background_image = inside
+
+
 def on_take_changed(scene):
     """Called whenever the take changed: keep the sequence and the clip current,
     once they are in use."""
@@ -98,6 +116,7 @@ def on_take_changed(scene):
         if clip is not None and first is not None and not error:
             if bpy.path.abspath(clip.filepath) != first or clip.frame_duration != count:
                 clip.filepath = first
+        show_background_in_range(scene)
 
 
 # ------------------------------------------------------------------------
@@ -169,6 +188,7 @@ class SM_OT_camera_background(TakeOperator, Operator):
         background.alpha = 1.0
         background.frame_method = 'FIT'
         data.show_background_images = True
+        show_background_in_range(scene)
         return {'FINISHED'}
 
 
@@ -292,10 +312,13 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.sm_integrate = PointerProperty(type=SMIntegrate)
     take_module.rt.change_hooks.append(on_take_changed)
+    bpy.app.handlers.frame_change_post.append(show_background_in_range)
 
 
 def unregister():
     take_module.rt.change_hooks.remove(on_take_changed)
+    if show_background_in_range in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(show_background_in_range)
     del bpy.types.Scene.sm_integrate
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

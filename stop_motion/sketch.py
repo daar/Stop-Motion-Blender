@@ -296,6 +296,12 @@ class SM_OT_grease_pencil(Operator):
         settings = scene.tool_settings
         settings.gpencil_stroke_placement_view3d = 'ORIGIN'
         settings.gpencil_sculpt.lock_axis = 'VIEW'
+        # every frame of the take gets its own drawing: drawing on a frame
+        # without one makes a new, empty one (Blender refuses to draw otherwise)
+        settings.use_keyframe_insert_auto = True
+        for layer in drawing.data.layers:
+            if len(layer.frames) == 0:
+                layer.frames.new(scene.frame_current)
         for obj in context.view_layer.objects:
             obj.select_set(obj == drawing)
         context.view_layer.objects.active = drawing
