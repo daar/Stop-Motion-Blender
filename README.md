@@ -56,11 +56,27 @@ The **Blender Tools** and **Sketch** panels hand the take to Blender's own tools
 | Motion tracking, stabilising, masks | *Open in Movie Clip Editor* makes the take a Movie Clip. It grows with the take and keeps its tracking data |
 | 3D | *Use as Camera Background* puts the take behind the 3D camera, to match objects and animation to the shot frames |
 | Compositor | *Set Up Compositor* builds a node tree with the take as input: plain, stabilised, keyed over a background (green screen), or with the 3D scene rendered over it |
-| Grease Pencil | *Draw With Grease Pencil* places a Grease Pencil object in front of the camera, for drawings animated on the timeline of the take |
+| Grease Pencil | *Draw With Grease Pencil* places a Grease Pencil object in front of the camera and switches a 3D Viewport to Draw mode; every frame of the take gets its own drawing |
+| 3D draft | Block the shot out in 3D first, see below |
 | Rendering | With *Through Compositor* in the Export panel, Render Movie renders the node tree instead of the plain take |
 
 For these tools a `sequence/` directory with gapless numbered links to the frames (held frames
 repeated) is kept inside the take directory.
+
+### Drafting a shot in 3D
+
+A shot can be planned in 3D and then animated to that plan, frame by frame:
+
+1. Open a 3D Viewport and look through the camera (keypad 0). The *3D Draft* panel in its sidebar
+   (tab *Stop Motion*) shows the live view behind the 3D scene, so the camera and stand-in objects
+   can be matched to the real set.
+2. Animate the stand-ins: a box for the puppet, an armature, Grease Pencil drawings.
+3. *Range From Animation*, then *Update Draft*: the scene is rendered through the camera for every
+   frame of the draft.
+4. Back in the Image Editor the draft of the frame that is shot next lies over the live view as a
+   ghost. Everything that moves in the draft (objects and bones) has its path drawn, with a mark for
+   every frame and a ring where it has to be in this frame. Move the puppet to the ring, capture,
+   and the draft moves on to the next frame.
 
 ### Trying it without a camera
 
@@ -108,6 +124,7 @@ The add-on lives in `stop_motion/`:
 | `integrate.py` | Movie Clip, camera background and compositor setups |
 | `sketch.py` | Sketching over the view and the Grease Pencil setup |
 | `hires.py` | High-res captures from a second camera |
+| `draft.py` | 3D draft: ghost and steps per frame, picture in the 3D Viewport |
 
 Run the tests with
 
@@ -117,3 +134,8 @@ This starts Blender with an empty temporary configuration. A fake camera with kn
 the place of the real one, so no camera is needed. The first part runs headless; the second part
 opens a Blender window for a few seconds, reads the drawn pixels back and presses keys through
 Blender's event simulation (`--headless-only` skips it).
+
+`tests/feature_tour.py` walks through every feature on real footage, for instance the frames of a
+stop motion film, and writes a report with screenshots:
+
+    blender --enable-event-simulate --python tests/feature_tour.py -- FRAMES_DIR [--sound FILE] [--camera]

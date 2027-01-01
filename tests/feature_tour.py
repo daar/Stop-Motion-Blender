@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import stop_motion  # noqa: E402
-from stop_motion import (controls, hires, integrate, liveview, sketch, take, view)  # noqa: E402
+from stop_motion import (controls, draft, hires, integrate, liveview, sketch, take, view)  # noqa: E402
 
 parser = argparse.ArgumentParser()
 parser.add_argument("frames")
@@ -421,6 +421,120 @@ def f_three_d(scene):
     drawing = bpy.data.objects[sketch.DRAWING_NAME]
     check(drawing.type == 'GREASEPENCIL' and drawing.parent == scene.camera)
     return "ok"
+
+
+def to_image_editor():
+    G.area.type = 'IMAGE_EDITOR'
+    G.region = next(r for r in G.area.regions if r.type == 'WINDOW')
+    G.area.spaces.active.image = bpy.data.images[liveview.IMAGE_NAME]
+    G.area.spaces.active.show_region_ui = False
+    with override():
+        bpy.ops.image.view_all(fit_view=True)
+
+
+@feature("3D Viewport: the take through the camera, drawing with Grease Pencil")
+def f_viewport(scene):
+    scene.sm_take.cursor = 89
+    G.area.type = 'VIEW_3D'
+    try:
+        yield 0.3
+        region = next(r for r in G.area.regions if r.type == 'WINDOW')
+        with bpy.context.temp_override(window=G.window, area=G.area, region=region):
+            check(bpy.ops.stopmotion.grease_pencil() == {'FINISHED'})
+        drawing = bpy.data.objects[sketch.DRAWING_NAME]
+        check(G.area.spaces.active.region_3d.view_perspective == 'CAMERA')
+        check(drawing.mode == 'PAINT_GREASE_PENCIL', "not in draw mode: %s" % drawing.mode)
+        scene.sm_draft.viewport_opacity = 0.999
+        yield 0.6
+        region = next(r for r in G.area.regions if r.type == 'WINDOW')
+        with bpy.context.temp_override(window=G.window, area=G.area, region=region):
+            x0, y0, x1, y1 = draft.camera_rect(bpy.context)
+        # the viewport shows frame 90 of the take inside the camera frame
+        path = os.path.join(OUT, "10_viewport_drawing.png")
+        with bpy.context.temp_override(window=G.window):
+            bpy.ops.screen.screenshot(filepath=path)
+        screen = take.load_frame(path)
+        u, v = 0.8, 0.8  # sky
+        px = int(region.x + x0 + (x1 - x0) * u)
+        py = int(region.y + y0 + (y1 - y0) * v)
+        got = tuple(int(c) for c in screen[screen.shape[0] - 1 - py, px, :3])
+        check(near(got, frame_pixel(scene, 89, u, v), 16), "viewport shows %s, the frame has %s" % (
+            got, frame_pixel(scene, 89, u, v)))
+        # draw a loop around the puppet with the mouse
+        to_window = lambda a, b: (int(region.x + x0 + (x1 - x0) * a), int(region.y + y0 + (y1 - y0) * b))
+        points = [to_window(0.43 + 0.13 * math.cos(i / 24 * 2 * math.pi),
+                            0.5 + 0.3 * math.sin(i / 24 * 2 * math.pi)) for i in range(25)]
+        G.window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=points[0][0], y=points[0][1])
+        yield 0.1
+        G.window.event_simulate(type='LEFTMOUSE', value='PRESS', x=points[0][0], y=points[0][1])
+        for x, y in points[1:]:
+            G.window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x, y=y)
+            yield 0.02
+        G.window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=points[-1][0], y=points[-1][1])
+        yield 0.5
+        frames = {f.frame_number: f for f in drawing.data.layers[0].frames}
+        check(90 in frames and len(frames[90].drawing.strokes) == 1,
+              "no stroke on frame 90: %s" % sorted(frames))
+        with bpy.context.temp_override(window=G.window):
+            bpy.ops.screen.screenshot(filepath=path)
+        with bpy.context.temp_override(window=G.window, area=G.area, region=region):
+            bpy.ops.object.mode_set(mode='OBJECT')
+        count = len(frames[90].drawing.strokes[0].points)
+    finally:
+        to_image_editor()
+    return "frame 90 shown in the camera frame; a stroke of %d points drawn on frame 90" % count
+
+
+@feature("3D draft: ghost of the 3D scene and steps per frame over the take")
+def f_draft(scene):
+    dr = scene.sm_draft
+    # the draft: a ball that hops across the set in 40 frames
+    for obj in scene.objects:
+        if obj.type == 'MESH':
+            obj.hide_render = True
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.6)
+    ball = bpy.context.view_layer.objects.active
+    ball.name = "Ball"
+    for frame in range(1, 41, 3):
+        t = (frame - 1) / 39
+        ball.location = (-3.0 + 6.0 * t, 0.0, 0.3 + 1.6 * abs(math.sin(t * 3 * math.pi)))
+        ball.keyframe_insert("location", frame=frame)
+    with override():
+        check(bpy.ops.stopmotion.draft_range() == {'FINISHED'})
+    check((dr.frame_start, dr.frame_end) == (1, 40), "range %d-%d" % (dr.frame_start, dr.frame_end))
+    began = time.monotonic()
+    with override():
+        check(bpy.ops.stopmotion.draft_render() == {'FINISHED'})
+    took = time.monotonic() - began
+    check(len([n for n in os.listdir(draft.draft_dir(scene)) if n.endswith(".png")]) == 40)
+    steps = draft.load_steps(scene)
+    check([p["name"] for p in steps["paths"]] == ["Ball"], "paths: %s" % [p["name"] for p in steps["paths"]])
+    scene.sm_take.cursor = 19  # frame 20 of the film
+    dr.show, dr.show_steps, dr.opacity = True, False, 1.0
+    look(P)
+    yield 0.5
+    here = draft.step_marks(scene, 19)[0]["here"]
+    ghost = take.load_frame(draft.draft_path(scene, 20))
+    height, width = ghost.shape[:2]
+    check(ghost[int((1 - here[1]) * height), int(here[0] * width), 3] == 255, "the ball is where its mark is")
+    check(ghost[2, 2, 3] == 0, "the draft is transparent around the ball")
+    on_ball, corner = look(here, (0.03, 0.5))
+    check(not near(on_ball, frame_pixel(scene, 19, *here), 12), "the ball is drawn over the frame")
+    check(near(corner, frame_pixel(scene, 19, 0.03, 0.5)), "the frame shows around it")
+    dr.opacity, dr.show_steps = 0.6, True
+    dr.color = (1.0, 0.1, 0.1)
+    ring = look(here)[0]
+    check(ring[0] > 200 and ring[1] < 90, "mark of frame 20: %s" % (ring,))
+    yield 0.2
+    shot("11_draft_over_frame_20")
+    scene.sm_take.cursor = 32
+    look(P)
+    yield 0.5
+    shot("12_draft_over_frame_33")
+    check(draft.step_marks(scene, 32)[0]["here"] != here, "the mark moves with the frame")
+    dr.show = dr.show_steps = False
+    bpy.data.objects.remove(ball)
+    return "40 frames rendered in %.1f s; ghost and step marks verified on frame 20" % took
 
 
 @feature("Compositor: keying the sky out (rendered still)")
