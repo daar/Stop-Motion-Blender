@@ -6,9 +6,11 @@ This script  adds stop motion capabilitiy to [blender](www.blender.org). For now
 > Please be aware that for the time being *stop motion blender* is a work in progress and that some features might break, change or dissapear. In case you do have suggestions and/or want to help develop this script, please file an issue or make a fork. Please share any video demo's or other descriptions on how to use this script and a link will be put on the wiki.
 
 ## Introduction
-After dowloading the stopmotion.blend file, the script *SM_blender* can be run. This will create a new tool panel in the **UV/Image Editor**.
+After dowloading the stopmotion.blend file, the script *SM_blender* can be run. This will create a new *Stop Motion* tab in the sidebar (N) of the **Image Editor**. Blender 4.2 or newer is required (tested with Blender 5.2).
 
-**Connect camera**: this will connect to the current camera and setup the *UV/Image editor* and create and auto refreshing preview.
+**Device**: the video device of the camera to capture from (default `/dev/video0`).
+
+**Connect camera**: this will connect to the current camera and setup the *Image Editor* and create an auto refreshing preview. Press again to disconnect.
 
 **Output dir**: This folder will contain all images being captured. 
 
