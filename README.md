@@ -37,10 +37,33 @@ Open an **Image Editor**, press **N** for the sidebar and pick the **Stop Motion
 | Guides | Aspect ratio mask, grid, safe areas, centre cross (never in the captured frames) |
 | Camera settings | Exposure, white balance, focus, ... of the camera, stored in the scene and restored on connect |
 | Time-lapse | Capture at a fixed interval, optionally for a number of frames |
+| X-sheet | One row per picture with its timeline frame, hold and a note; click a row to show the frame |
+| Exposure | Clipping view: blown-out highlights red, crushed shadows blue |
+| Reference | An image or image sequence over the view, with opacity, scale and offset (rotoscoping, lining up with an earlier shot) |
+| Sketch | Draw, line and erase straight over the live view, one sketch per frame, stored as Blender annotations |
 | Export | H.264 movie with the sound of the Video Sequencer, or a numbered image sequence |
 
-Drawing on the picture (motion paths, marks) works with Blender's own annotation tool in the Image
-Editor, and sound for lip sync can be added as a sound strip in the Video Sequencer.
+Sound for lip sync can be added as a sound strip in the Video Sequencer.
+
+### Working with the rest of Blender
+
+The **Blender Tools** and **Sketch** panels hand the take to Blender's own tools:
+
+| | |
+|---|---|
+| Motion tracking, stabilising, masks | *Open in Movie Clip Editor* makes the take a Movie Clip. It grows with the take and keeps its tracking data |
+| 3D | *Use as Camera Background* puts the take behind the 3D camera, to match objects and animation to the shot frames |
+| Compositor | *Set Up Compositor* builds a node tree with the take as input: plain, stabilised, keyed over a background (green screen), or with the 3D scene rendered over it |
+| Grease Pencil | *Draw With Grease Pencil* places a Grease Pencil object in front of the camera, for drawings animated on the timeline of the take |
+| Rendering | With *Through Compositor* in the Export panel, Render Movie renders the node tree instead of the plain take |
+
+For these tools a `sequence/` directory with gapless numbered links to the frames (held frames
+repeated) is kept inside the take directory.
+
+### Trying it without a camera
+
+`sample/bounce/` holds 25 images, one second at 25 fps. Import them with *Take > Import Images*,
+switch on *Animation > On Captured Frames* and step through them to see the onion skin at work.
 
 ### Keypad
 
@@ -63,8 +86,9 @@ The keys can be changed in the Blender preferences under Keymap (search for "sto
 
 Compared to a dedicated program such as Dragonframe, these are still missing: DSLR and mirrorless
 cameras over USB (only webcams and capture cards that show up as a video device work), macOS and
-Windows, lighting (DMX) and motion control, stereoscopic shooting, exposure sheets and dialogue
-track reading, reference video layers and multiple exposures per frame.
+Windows, lighting (DMX) and motion control, stereoscopic shooting, dialogue
+track reading, video files as reference layer and multiple exposures per frame. Playback in the
+view is silent; sound plays in the Video Sequencer and in the rendered movie.
 
 ## Development
 
@@ -79,6 +103,8 @@ The add-on lives in `stop_motion/`:
 | `guides.py` | Composition guides |
 | `controls.py` | Camera settings |
 | `export.py` | Movie and image sequence export |
+| `integrate.py` | Movie Clip, camera background and compositor setups |
+| `sketch.py` | Sketching over the view and the Grease Pencil setup |
 
 Run the tests with
 
