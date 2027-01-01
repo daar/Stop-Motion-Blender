@@ -1,17 +1,90 @@
-[![license](https://img.shields.io/badge/license-%20MIT-blue.svg)](../master/LICENSE) <img src="https://www.blender.org/wp-content/themes/bthree/assets/images/logo.png" alt="Blender" width="15%" height="15%"/>
+[![license](https://img.shields.io/badge/license-%20MIT-blue.svg)](../master/LICENSE)
 
-# Stop motion blender
-This script  adds stop motion capabilitiy to [blender](www.blender.org). For now SM-blender relies on ffmpeg and it's availbility from the commandline.
+# Stop Motion Blender
 
-> Please be aware that for the time being *stop motion blender* is a work in progress and that some features might break, change or dissapear. In case you do have suggestions and/or want to help develop this script, please file an issue or make a fork. Please share any video demo's or other descriptions on how to use this script and a link will be put on the wiki.
+A [Blender](https://www.blender.org) add-on for shooting stop motion animation: a real-time live
+view of the camera with onion skinning, frame capture, review and playback, all inside the Image
+Editor. The captured frames end up in the Video Sequencer, so the film can be edited, given sound
+and rendered with the tools Blender already has.
 
-## Introduction
-After dowloading the stopmotion.blend file, the script *SM_blender* can be run. This will create a new *Stop Motion* tab in the sidebar (N) of the **Image Editor**. Blender 4.2 or newer is required (tested with Blender 5.2).
+> Work in progress. Things may still change; suggestions, issues and forks are welcome.
 
-**Device**: the video device of the camera to capture from (default `/dev/video0`).
+Requires Blender 5.0 or newer (developed and tested on 5.2), Linux, `ffmpeg` and `v4l-utils`.
+See [INSTALL](INSTALL) for the setup.
 
-**Connect camera**: this will connect to the current camera and setup the *Image Editor* and create an auto refreshing preview. Press again to disconnect.
+## Using it
 
-**Output dir**: This folder will contain all images being captured. 
+Open an **Image Editor**, press **N** for the sidebar and pick the **Stop Motion** tab.
 
-**Capture frame**: This will capture a single frame from the camera and place the image in the folder specified. A link to this image is added in the **Video Sequence Editor** so it can be rendered later on. Make sure you keep the images in this folder.
+1. **Camera**: choose the camera and resolution and press *Connect Camera*. The live view appears
+   in the editor. *Test pattern* as source gives a moving picture without a camera.
+2. **Take**: choose the directory for the frames and press *Capture Frame* (keypad Enter) for
+   every pose. The previous frame shows through the live view, so you see how far you moved.
+3. **Animation**: step through the frames, play them back, and adjust the onion skin.
+4. **Export**: render a movie, or write a numbered image sequence.
+
+### Features
+
+| | |
+|---|---|
+| Live view | Camera frame rate, drawn with the GPU; zoom and pan with the usual Image Editor controls to punch in |
+| Onion skin | The previous 1 to 5 frames through the live view, with adjustable opacity; optionally also while stepping through captured frames |
+| Blend modes | Onion skin, difference (line a shot up again after a bump), lights prominent, darks prominent |
+| Capture | PNG or JPEG; averaging of up to 60 video frames against camera noise; shooting on ones, twos, ... |
+| Editing | Reshoot a frame, delete it (the file goes to `deleted/`), restore it, hold a frame longer |
+| Import | Add the images of an earlier project to the take, or rebuild a take from its directory |
+| Review | Step, short play of the last frames, play all, loop, toggle and auto toggle between live and the last frame; scrubbing the timeline steps through the take as well |
+| Guides | Aspect ratio mask, grid, safe areas, centre cross (never in the captured frames) |
+| Camera settings | Exposure, white balance, focus, ... of the camera, stored in the scene and restored on connect |
+| Time-lapse | Capture at a fixed interval, optionally for a number of frames |
+| Export | H.264 movie with the sound of the Video Sequencer, or a numbered image sequence |
+
+Drawing on the picture (motion paths, marks) works with Blender's own annotation tool in the Image
+Editor, and sound for lip sync can be added as a sound strip in the Video Sequencer.
+
+### Keypad
+
+With the mouse over the stop motion view:
+
+| Key | Action |
+|---|---|
+| Enter | Capture a frame |
+| 1 / 2 | Step back / forward |
+| 3 | Go to the live view |
+| 4 | Hold to see the last frame (or the live view, when on a frame) |
+| 5 | Auto toggle between live and the last frame |
+| 0 | Short play |
+| 7 | Play all |
+| + / - | Onion skin opacity |
+
+The keys can be changed in the Blender preferences under Keymap (search for "stopmotion").
+
+## Not there yet
+
+Compared to a dedicated program such as Dragonframe, these are still missing: DSLR and mirrorless
+cameras over USB (only webcams and capture cards that show up as a video device work), macOS and
+Windows, lighting (DMX) and motion control, stereoscopic shooting, exposure sheets and dialogue
+track reading, reference video layers and multiple exposures per frame.
+
+## Development
+
+The add-on lives in `stop_motion/`:
+
+| File | |
+|---|---|
+| `feed.py` | Camera discovery and the ffmpeg process that streams frames |
+| `liveview.py` | Camera connection and drawing in the Image Editor |
+| `take.py` | The take: capture, editing, import, time-lapse, Video Sequencer |
+| `view.py` | Onion skin, blend modes, stepping, playback, keypad |
+| `guides.py` | Composition guides |
+| `controls.py` | Camera settings |
+| `export.py` | Movie and image sequence export |
+
+Run the tests with
+
+    python3 tests/run.py
+
+This starts Blender with an empty temporary configuration. A fake camera with known pictures takes
+the place of the real one, so no camera is needed. The first part runs headless; the second part
+opens a Blender window for a few seconds, reads the drawn pixels back and presses keys through
+Blender's event simulation (`--headless-only` skips it).

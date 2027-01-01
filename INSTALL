@@ -1,15 +1,26 @@
-Here's a step-by-step instruction on how to get SM-Blender working on your machine. SM-Blender requires Blender 4.2 or newer (tested with Blender 5.2). Please note that until now SM-Blender has been tested only on linux, altough any system containing a working ffmpeg should be able to work.
+Stop Motion Blender needs
 
-Prerequisites
-If you would like to get SM-Blender working, you need ffmpeg (https://ffmpeg.org/) intalled on your computer. The ffmpeg application should be runnable accessible from the commandline.
+  - Blender 5.0 or newer
+  - Linux with a camera that shows up as a video device (webcam, HDMI capture card)
+  - ffmpeg (https://ffmpeg.org/) and v4l-utils (for v4l2-ctl), both runnable from the commandline
 
-Setting up blender
-  1. Download the SM-blender.py script locally
-  2. Open up the blender preferences (Edit > Preferences > Add-ons)
-  3. Via "Install from Disk..." (dropdown arrow in the top right corner) select the SM_blender.py file and enable the "Stop Motion" add-on
-  4. Open up the Image Editor and in the sidebar (shortcut = N) you should see a new tab called "Stop Motion"
-  5. Set "Device" to the video device of your camera (default /dev/video0)
+Installing
 
-Using SM-Blender
-This is as simple as pressing the button "Capture frame". What this does is call ffmpeg to capture a single frame from the device and store it in the folder defined by "Output dir". It will then add this frame to the Video Sequence Editor at the current frame location and advance one frame.
-Once all frames have been captured, the seuqence can be rendered into a movie clip, with or without sound. Additionally other blender features can be used to enhance the result. Please check the blender documentation for more help.
+  1. Download or clone this repository
+  2. Make a zip file of the stop_motion directory:
+         zip -r stop_motion.zip stop_motion
+     (or, without the zip program: python3 -m zipfile -c stop_motion.zip stop_motion)
+  3. In Blender open Edit > Preferences > Add-ons, choose "Install from Disk..." from the
+     dropdown arrow in the top right corner and select stop_motion.zip
+  4. Enable the "Stop Motion" add-on
+  5. Open an Image Editor, press N for the sidebar and pick the "Stop Motion" tab
+
+For development, link the directory instead of zipping it, so changes are picked up when Blender
+starts (adjust the Blender version in the path):
+
+    ln -s "$PWD/stop_motion" ~/.config/blender/5.2/scripts/addons/stop_motion
+
+Using it
+
+See README.md. In short: press "Connect Camera", pose, press "Capture Frame" (or Enter on the
+keypad), repeat, and render the movie from the Export panel.
