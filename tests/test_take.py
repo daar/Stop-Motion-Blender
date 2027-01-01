@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 import numpy as np
 
+import numpy as np  # noqa: F811
 from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
                     test, controls, integrate, liveview, sketch, take)
 from stop_motion import feed as feed_module
@@ -617,6 +618,42 @@ def grease_pencil_drawing_over_the_take():
     check_color(movie_pixel(movie, 32, 4), BLUE, "the take shows where nothing is drawn", tolerance=25)
     line = movie_pixel(movie, 32, 24)
     assert max(line) < 60, "the drawn line is rendered over the take: %s" % (line,)
+
+
+@test
+def one_second_clip_from_25_images():
+    """The whole way through without a camera: 25 images in, one second of film out."""
+    import json
+    import subprocess
+    import tempfile
+    from make_sample import make_sample
+    scene = fresh_scene()
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    made = make_sample(source, 25, 320, 180)
+    assert len(made) == 25
+    assert bpy.ops.stopmotion.import_images(directory=source) == {'FINISHED'}
+    tk = scene.sm_take
+    assert len(tk.frames) == 25 and scene.frame_end == 25
+    assert (scene.render.resolution_x, scene.render.resolution_y) == (320, 180)
+    # the ball travels to the right: its picture differs from frame to frame
+    first, last = take.load_frame(take.frame_path(scene, tk.frames[0])), \
+        take.load_frame(take.frame_path(scene, tk.frames[24]))
+    orange = lambda a: np.argwhere((a[..., 0] > 200) & (a[..., 2] < 90))[:, 1].mean()
+    assert orange(first) < 80 and orange(last) > 240, "imported in the right order"
+    scene.render.fps = 25
+    movie = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "bounce.mp4")
+    scene.sm_export.movie_path = movie
+    assert bpy.ops.stopmotion.render_movie() == {'FINISHED'}
+    if not shutil.which("ffprobe"):
+        return
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height,nb_read_frames,r_frame_rate:format=duration", "-of", "json", movie],
+        capture_output=True, text=True).stdout)
+    stream = probe["streams"][0]
+    assert int(stream["nb_read_frames"]) == 25 and stream["r_frame_rate"] == "25/1", stream
+    assert (stream["width"], stream["height"]) == (320, 180), stream
+    assert abs(float(probe["format"]["duration"]) - 1.0) < 0.05, probe["format"]
 
 
 V4L2_OUTPUT = """
