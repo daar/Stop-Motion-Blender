@@ -181,6 +181,9 @@ def draw_hud(context, rect):
             text, color = "No camera connected", (0.8, 0.8, 0.8, 1.0)
     else:
         text, color = "%d / %d" % (take.cursor + 1, count), (1.0, 1.0, 1.0, 1.0)
+        note = take.frames[take.cursor].note
+        if note:
+            text += "   " + note
     if rt.playing is not None:
         text += "   PLAY"
     elif rt.auto_toggle:

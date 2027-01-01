@@ -365,6 +365,27 @@ def real_feed_reports_bad_device():
 
 
 @test
+def x_sheet_follows_the_view_and_keeps_notes():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    tk.frames[1].note = "blink"
+    tk.sheet_index = 1  # clicking a row
+    assert tk.cursor == 1 and scene.frame_current == 2
+    tk.cursor = 0  # stepping in the view
+    assert tk.sheet_index == 0
+    tk.cursor = 3  # live: the last row stays highlighted
+    assert tk.sheet_index == 2
+    tk.cursor = 1
+    bpy.ops.stopmotion.delete()
+    assert [frame.note for frame in tk.frames] == ["", ""]
+    bpy.ops.stopmotion.restore()
+    assert [frame.note for frame in tk.frames] == ["", "blink", ""], "notes survive delete and restore"
+
+
+@test
 def export_image_sequence():
     import tempfile
     scene = fresh_scene()

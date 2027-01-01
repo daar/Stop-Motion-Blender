@@ -13,7 +13,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty, PointerProperty, StringProperty)
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import Operator, Panel, PropertyGroup, UIList
 
 from . import liveview
 
@@ -30,6 +30,7 @@ class Runtime:
     arrays = OrderedDict()  # file path -> (height, width, 4) uint8, top row first
     pending = set()
     syncing = False
+    sheet_syncing = False
     timelapse = None  # dict(next, captured) while a time-lapse runs
     timelapse_error = ""
 
@@ -205,7 +206,21 @@ def sync_cursor_to_timeline(scene):
 def cursor_update(self, context):
     if not rt.syncing:
         sync_cursor_to_timeline(self.id_data)
+    # the X-sheet highlights the shown frame
+    index = min(self.cursor, len(self.frames) - 1)
+    if self.sheet_index != index:
+        rt.sheet_syncing = True
+        try:
+            self.sheet_index = index
+        finally:
+            rt.sheet_syncing = False
     liveview.tag_redraw()
+
+
+def sheet_index_update(self, context):
+    """Clicking a row of the X-sheet shows that frame."""
+    if not rt.sheet_syncing and 0 <= self.sheet_index < len(self.frames):
+        self.cursor = self.sheet_index
 
 
 def hold_update(self, context):
@@ -249,9 +264,14 @@ class SMFrame(PropertyGroup):
                       default=1, min=1, max=1000, update=hold_update)
 
 
+    note: StringProperty(name="Note", description="Note for this frame, shown in the X-sheet "
+                         "and in the view (a pose to hit, a sound, a reminder)")
+
+
 class SMDeletedFrame(PropertyGroup):
     index: IntProperty()
     hold: IntProperty(default=1)
+    note: StringProperty()
 
 
 class SMTake(PropertyGroup):
@@ -282,6 +302,7 @@ class SMTake(PropertyGroup):
     counter: IntProperty()
     # position in the take: an index in `frames`, or len(frames) for the live view
     cursor: IntProperty(min=0, update=cursor_update)
+    sheet_index: IntProperty(update=sheet_index_update)
 
 
 def is_live(take):
@@ -511,6 +532,7 @@ class SM_OT_delete(Operator):
         deleted.name = frame.name
         deleted.index = index
         deleted.hold = frame.hold
+        deleted.note = frame.note
         trash(scene, frame.name)
         take.frames.remove(index)
         sync_sequencer(scene)
@@ -544,6 +566,7 @@ class SM_OT_restore(Operator):
             frame = take.frames.add()
             frame.name = deleted.name
             frame.hold = deleted.hold
+            frame.note = deleted.note
             take.frames.move(len(take.frames) - 1, index)
         finally:
             rt.syncing = False
@@ -734,6 +757,51 @@ class SM_PT_take(Panel):
         layout.operator("stopmotion.scan", icon='FILE_FOLDER')
 
 
+class SM_UL_sheet(UIList):
+    """One row per captured frame: timeline frame, picture number, hold, note."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index):
+        row = layout.row(align=True)
+        left = row.row(align=True)
+        left.ui_units_x = 3.2
+        left.label(text="%d" % index_to_timeline(data, index))
+        hold = row.row(align=True)
+        hold.ui_units_x = 3.0
+        hold.prop(item, "hold", text="")
+        row.prop(item, "note", text="", emboss=False, placeholder="Note")
+
+    def filter_items(self, context, data, prop):
+        # timeline order; the filter field searches the notes
+        frames = getattr(data, prop)
+        flags = [self.bitflag_filter_item] * len(frames)
+        if self.filter_name:
+            wanted = self.filter_name.lower()
+            flags = [self.bitflag_filter_item if wanted in frame.note.lower() else 0
+                     for frame in frames]
+        return flags, []
+
+
+class SM_PT_sheet(Panel):
+    bl_label = "X-Sheet"
+    bl_category = "Stop Motion"
+    bl_space_type = 'IMAGE_EDITOR'
+    bl_region_type = 'UI'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        take = scene.sm_take
+        fps = scene.render.fps / scene.render.fps_base
+        length = total_length(take)
+        layout.label(text="%d pictures, %d frames, %.1f s" % (len(take.frames), length, length / fps))
+        row = layout.row(align=True)
+        row.label(text="Frame")
+        row.label(text="Hold")
+        row.label(text="Note")
+        layout.template_list("SM_UL_sheet", "", take, "frames", take, "sheet_index", rows=8)
+
+
 class SM_PT_timelapse(Panel):
     bl_label = "Time-Lapse"
     bl_category = "Stop Motion"
@@ -771,8 +839,10 @@ classes = (
     SM_OT_scan,
     SM_OT_import_images,
     SM_OT_timelapse,
+    SM_UL_sheet,
     SM_PT_take,
     SM_PT_timelapse,
+    SM_PT_sheet,
 )
 
 
