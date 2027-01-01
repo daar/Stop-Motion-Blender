@@ -509,6 +509,49 @@ def live_view_over_imported_frames():
     assert len(scene.sm_take.frames) == 3
 
 
+@test
+def timelapse_captures_at_the_interval():
+    import time
+    scene, fake = start(solid(RED))
+    tk = scene.sm_take
+    tk.timelapse_interval = 0.1
+    tk.timelapse_count = 4
+    began = time.monotonic()
+    with override():
+        assert bpy.ops.stopmotion.timelapse() == {'FINISHED'}
+    yield 0.16
+    assert 1 <= len(tk.frames) <= 3, "first frame right away, then one per interval"
+    while take.rt.timelapse is not None and time.monotonic() - began < 3.0:
+        yield 0.02
+    elapsed = time.monotonic() - began
+    assert len(tk.frames) == 4 and take.rt.timelapse is None, "stops after the frame count"
+    assert 0.28 <= elapsed <= 0.6, "4 frames at 0.1 s take 0.3 s, took %.2f" % elapsed
+    yield 0.3
+    assert len(tk.frames) == 4, "and stays stopped"
+
+
+@test
+def timelapse_stops_on_request_and_on_camera_loss():
+    scene, fake = start(solid(RED))
+    tk = scene.sm_take
+    tk.timelapse_interval = 0.05
+    with override():
+        bpy.ops.stopmotion.timelapse()
+    yield 0.2
+    with override():
+        bpy.ops.stopmotion.timelapse()  # pressing again stops
+    count = len(tk.frames)
+    assert count >= 2 and take.rt.timelapse is None
+    yield 0.2
+    assert len(tk.frames) == count
+    with override():
+        bpy.ops.stopmotion.timelapse()
+    yield 0.1
+    liveview.disconnect()
+    yield 0.2
+    assert take.rt.timelapse is None and "Connect the camera" in take.rt.timelapse_error
+
+
 WHITE = (255, 255, 255)
 
 

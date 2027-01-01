@@ -5,13 +5,14 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections import OrderedDict
 
 import bpy
 import numpy as np
 from bpy.app.handlers import persistent
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, IntProperty,
-                       PointerProperty, StringProperty)
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       IntProperty, PointerProperty, StringProperty)
 from bpy.types import Operator, Panel, PropertyGroup
 
 from . import liveview
@@ -29,6 +30,8 @@ class Runtime:
     arrays = OrderedDict()  # file path -> (height, width, 4) uint8, top row first
     pending = set()
     syncing = False
+    timelapse = None  # dict(next, captured) while a time-lapse runs
+    timelapse_error = ""
 
 
 rt = Runtime
@@ -227,6 +230,7 @@ def on_frame_change(scene, _depsgraph=None):
 
 @persistent
 def on_load(_dummy):
+    stop_timelapse()
     rt.arrays.clear()
     rt.pending.clear()
 
@@ -263,6 +267,12 @@ class SMTake(PropertyGroup):
         "(1 = shooting on ones, 2 = on twos)", default=1, min=1, max=24)
     channel: IntProperty(name="Channel", description="Video Sequencer channel of the take strip",
                          default=1, min=1, max=128)
+    timelapse_interval: FloatProperty(
+        name="Interval", description="Seconds between two time-lapse captures",
+        default=5.0, min=0.05, soft_max=3600.0, unit='TIME')
+    timelapse_count: IntProperty(
+        name="Frames", description="Stop the time-lapse after this many frames (0: go on until stopped)",
+        default=0, min=0)
     frames: CollectionProperty(type=SMFrame)
     deleted: CollectionProperty(type=SMDeletedFrame)
     counter: IntProperty()
@@ -341,6 +351,31 @@ def match_render_settings(scene, array):
     scene.render.resolution_percentage = 100
 
 
+def capture_frame(scene):
+    """Capture a frame and add it to the end of the take. Returns an error
+    message or None."""
+    take = scene.sm_take
+    array, error = grab(scene)
+    if error:
+        return error
+    try:
+        name = store(scene, array)
+    except (OSError, RuntimeError) as exc:
+        return "Could not save the frame: %s" % exc
+    if not take.frames:
+        match_render_settings(scene, array)
+    rt.syncing = True
+    try:
+        frame = take.frames.add()
+        frame.name = name
+        frame.hold = take.default_hold
+    finally:
+        rt.syncing = False
+    sync_sequencer(scene, appended=True)
+    take.cursor = len(take.frames)  # back to the live view
+    return None
+
+
 class SM_OT_capture(Operator):
     """Capture a frame from the camera and add it to the end of the take"""
     bl_idname = "stopmotion.capture"
@@ -352,28 +387,67 @@ class SM_OT_capture(Operator):
         return liveview.view_poll(context)
 
     def execute(self, context):
-        scene = context.scene
-        take = scene.sm_take
-        array, error = grab(scene)
+        error = capture_frame(context.scene)
         if error:
             self.report({'ERROR'}, error)
             return {'CANCELLED'}
-        try:
-            name = store(scene, array)
-        except (OSError, RuntimeError) as exc:
-            self.report({'ERROR'}, "Could not save the frame: %s" % exc)
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------------
+#    time-lapse
+# ------------------------------------------------------------------------
+
+def timelapse_tick():
+    state = rt.timelapse
+    scene = bpy.context.scene
+    if state is None:
+        return None
+    take = scene.sm_take
+    now = time.monotonic()
+    if now < state["next"]:
+        return max(0.005, min(0.25, state["next"] - now))
+    error = capture_frame(scene)
+    if error:
+        state["error"] = error
+        stop_timelapse()
+        return None
+    state["captured"] += 1
+    if take.timelapse_count and state["captured"] >= take.timelapse_count:
+        stop_timelapse()
+        return None
+    # keep to the schedule, whatever time the capture itself took
+    state["next"] += take.timelapse_interval
+    if state["next"] < now:
+        state["next"] = now
+    liveview.tag_redraw()
+    return max(0.005, min(0.25, state["next"] - time.monotonic()))
+
+
+def stop_timelapse():
+    if rt.timelapse is not None:
+        rt.timelapse_error = rt.timelapse.get("error", "")
+    rt.timelapse = None
+    if bpy.app.timers.is_registered(timelapse_tick):
+        bpy.app.timers.unregister(timelapse_tick)
+    liveview.tag_redraw()
+
+
+class SM_OT_timelapse(Operator):
+    """Capture a frame at a fixed interval; press again to stop"""
+    bl_idname = "stopmotion.timelapse"
+    bl_label = "Time-Lapse"
+
+    def execute(self, context):
+        if rt.timelapse is not None:
+            stop_timelapse()
+            return {'FINISHED'}
+        if not liveview.is_connected():
+            self.report({'ERROR'}, "Connect the camera first")
             return {'CANCELLED'}
-        if not take.frames:
-            match_render_settings(scene, array)
-        rt.syncing = True
-        try:
-            frame = take.frames.add()
-            frame.name = name
-            frame.hold = take.default_hold
-        finally:
-            rt.syncing = False
-        sync_sequencer(scene, appended=True)
-        take.cursor = len(take.frames)  # back to the live view
+        rt.timelapse_error = ""
+        rt.timelapse = {"next": time.monotonic(), "captured": 0}
+        bpy.app.timers.register(timelapse_tick, first_interval=0.0)
         return {'FINISHED'}
 
 
@@ -648,6 +722,32 @@ class SM_PT_take(Panel):
         layout.operator("stopmotion.scan", icon='FILE_FOLDER')
 
 
+class SM_PT_timelapse(Panel):
+    bl_label = "Time-Lapse"
+    bl_category = "Stop Motion"
+    bl_space_type = 'IMAGE_EDITOR'
+    bl_region_type = 'UI'
+    bl_parent_id = "SM_PT_take"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        take = context.scene.sm_take
+        running = rt.timelapse is not None
+        col = layout.column()
+        col.enabled = not running
+        col.prop(take, "timelapse_interval")
+        col.prop(take, "timelapse_count")
+        layout.operator("stopmotion.timelapse", icon='TIME', depress=running,
+                        text="Stop Time-Lapse" if running else "Start Time-Lapse")
+        if running:
+            layout.label(text="%d frames captured" % rt.timelapse["captured"])
+        elif rt.timelapse_error:
+            layout.label(text=rt.timelapse_error, icon='ERROR')
+
+
 classes = (
     SMFrame,
     SMDeletedFrame,
@@ -658,7 +758,9 @@ classes = (
     SM_OT_restore,
     SM_OT_scan,
     SM_OT_import_images,
+    SM_OT_timelapse,
     SM_PT_take,
+    SM_PT_timelapse,
 )
 
 
@@ -672,6 +774,7 @@ def register():
 
 
 def unregister():
+    stop_timelapse()
     bpy.app.handlers.load_post.remove(on_load)
     bpy.app.handlers.frame_change_post.remove(on_frame_change)
     if bpy.app.timers.is_registered(load_pending):
