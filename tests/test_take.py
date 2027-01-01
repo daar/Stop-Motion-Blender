@@ -210,6 +210,100 @@ def scan_directory():
     assert take.is_live(scene.sm_take)
 
 
+def write_images(directory, entries, file_format='PNG'):
+    """entries: (file name, colour) pairs written as image files."""
+    os.makedirs(directory, exist_ok=True)
+    for name, color in entries:
+        take.save_frame(solid(color), os.path.join(directory, name), file_format, 95)
+
+
+@test
+def import_images_from_another_project():
+    import tempfile
+    scene = fresh_scene()
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    # names that only sort right when numbers are compared as numbers
+    write_images(source, [("shot_10.png", BLUE), ("shot_2.png", GREEN), ("shot_1.png", RED)])
+    with open(os.path.join(source, "notes.txt"), "w") as handle:
+        handle.write("not an image")
+    assert bpy.ops.stopmotion.import_images(directory=source) == {'FINISHED'}
+    tk = scene.sm_take
+    assert len(tk.frames) == 3
+    assert [disk_color(scene, i) for i in range(3)] == [RED, GREEN, BLUE]
+    directory = take.take_dir(scene)
+    assert all(os.path.exists(os.path.join(directory, name)) for name in names(scene)), \
+        "the images are copied to the take directory"
+    assert sorted(os.listdir(source)) == ["notes.txt", "shot_1.png", "shot_10.png", "shot_2.png"], \
+        "the other project is left alone"
+    assert strip_files(scene) == names(scene) and scene.frame_end == 3
+    assert (scene.render.resolution_x, scene.render.resolution_y) == (64, 48)
+    assert tk.cursor == 2, "without a camera the last imported frame is shown"
+    view_image = bpy.data.images[liveview.IMAGE_NAME]
+    assert tuple(view_image.size) == (64, 48), "the view takes the size of the images"
+
+
+@test
+def import_selected_images_after_captures():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, WHITE)
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    write_images(source, [("a.png", RED), ("b.png", GREEN), ("c.png", BLUE)])
+    bpy.ops.stopmotion.import_images(directory=source, files=[{"name": "c.png"}, {"name": "a.png"}])
+    tk = scene.sm_take
+    assert [disk_color(scene, i) for i in range(3)] == [WHITE, RED, BLUE], "only the selected, in order"
+    assert take.is_live(tk), "with a camera the view goes back to live"
+    capture(scene, fake, GREEN)  # capturing goes on after the imported frames
+    assert [disk_color(scene, i) for i in range(4)] == [WHITE, RED, BLUE, GREEN]
+    assert len(set(names(scene))) == 4
+
+
+@test
+def import_before_shown_frame():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, RED)
+    capture(scene, fake, BLUE)
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    write_images(source, [("1.png", GREEN), ("2.png", WHITE)])
+    scene.sm_take.cursor = 1
+    bpy.ops.stopmotion.import_images(directory=source, position='CURSOR')
+    assert [disk_color(scene, i) for i in range(4)] == [RED, GREEN, WHITE, BLUE]
+    assert strip_files(scene) == names(scene)
+
+
+@test
+def import_converts_other_formats():
+    import tempfile
+    scene = fresh_scene()
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    write_images(source, [("old_001.bmp", RED)], 'BMP')
+    write_images(source, [("old_002.jpeg", GREEN)], 'JPEG')
+    bpy.ops.stopmotion.import_images(directory=source)
+    assert [os.path.splitext(name)[1] for name in names(scene)] == [".png", ".jpg"]
+    check_color(disk_color(scene, 0), RED, "converted bmp")
+    check_color(disk_color(scene, 1), GREEN, "copied jpeg", tolerance=6)
+
+
+@test
+def import_rejects_bad_input():
+    import tempfile
+    scene = fresh_scene()
+    empty = tempfile.mkdtemp(prefix="sm_test_take_")
+    for directory, message in ((empty, "No images"), ("/does/not/exist", "Pick a directory"),
+                               (take.take_dir(scene), "take directory already")):
+        os.makedirs(take.take_dir(scene), exist_ok=True)
+        try:
+            bpy.ops.stopmotion.import_images(directory=directory)
+        except RuntimeError as error:
+            assert message in str(error), str(error)
+        else:
+            raise AssertionError("importing from %s must fail" % directory)
+    assert len(scene.sm_take.frames) == 0
+
+
 @test
 def frames_load_from_disk_on_demand():
     scene = fresh_scene()

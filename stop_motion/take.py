@@ -2,6 +2,8 @@
 as image files in the take directory and mirrored to the Video Sequencer."""
 
 import os
+import re
+import shutil
 import tempfile
 from collections import OrderedDict
 
@@ -17,6 +19,8 @@ from . import liveview
 STRIP_NAME = "Stop Motion Take"
 DELETED_DIR = "deleted"
 EXTENSIONS = {'PNG': ".png", 'JPEG': ".jpg"}
+# image files that can be imported; the first three are copied as they are
+IMPORT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".tga", ".exr", ".webp")
 CACHE_BYTES = 1024 ** 3  # decoded frames kept in memory
 LOAD_INTERVAL = 0.02
 
@@ -293,20 +297,31 @@ def grab(scene):
     return (mean + 0.5).astype(np.uint8), None
 
 
-def store(scene, array):
-    """Save a grabbed frame in the take directory and return its file name."""
+def new_name(scene, extension):
+    """A file name in the take directory that is not in use yet."""
     take = scene.sm_take
     directory = take_dir(scene)
     os.makedirs(directory, exist_ok=True)
     while True:
         take.counter += 1
-        name = "frame_%05d%s" % (take.counter, EXTENSIONS[take.file_format])
+        name = "frame_%05d%s" % (take.counter, extension)
         if not os.path.exists(os.path.join(directory, name)):
-            break
-    path = os.path.join(directory, name)
+            return name
+
+
+def store(scene, array):
+    """Save a grabbed frame in the take directory and return its file name."""
+    take = scene.sm_take
+    name = new_name(scene, EXTENSIONS[take.file_format])
+    path = os.path.join(take_dir(scene), name)
     save_frame(array, path, take.file_format, take.quality)
     cache_put(path, array)
     return name
+
+
+def natural_key(name):
+    """Sort key that puts img2 before img10."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
 def trash(scene, name):
@@ -476,7 +491,115 @@ class SM_OT_scan(Operator):
             rt.syncing = False
         sync_sequencer(scene)
         take.cursor = len(take.frames)
+        if names and not liveview.is_connected():
+            first = load_frame(frame_path(scene, take.frames[0]))
+            if first is not None:
+                liveview.view_image(first.shape[1], first.shape[0])
+            take.cursor = len(take.frames) - 1
+        liveview.show_view(context)
         self.report({'INFO'}, "Loaded %d frames" % len(names))
+        return {'FINISHED'}
+
+
+class SM_OT_import_images(Operator):
+    """Add the images of another project to the take. Select the images, or select nothing to take every image in the directory. They are copied to the take directory in file name order"""
+    bl_idname = "stopmotion.import_images"
+    bl_label = "Import Images"
+
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement,
+                              options={'HIDDEN', 'SKIP_SAVE'})
+    filter_image: BoolProperty(default=True, options={'HIDDEN'})
+    filter_folder: BoolProperty(default=True, options={'HIDDEN'})
+    position: EnumProperty(
+        name="Add", description="Where the images go in the take",
+        items=(('END', "At the End", "After the last frame of the take"),
+               ('CURSOR', "Before Shown Frame", "Before the frame that is shown")))
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        source = bpy.path.abspath(self.directory)
+        if not os.path.isdir(source):
+            self.report({'ERROR'}, "Pick a directory with images")
+            return {'CANCELLED'}
+        target = take_dir(scene)
+        if os.path.realpath(source) == os.path.realpath(target):
+            self.report({'ERROR'}, "These images are in the take directory already, "
+                        "use Load Frames From Directory")
+            return {'CANCELLED'}
+        names = [entry.name for entry in self.files if entry.name]
+        if not names:
+            names = os.listdir(source)
+        names = sorted((name for name in names
+                        if os.path.splitext(name)[1].lower() in IMPORT_EXTENSIONS
+                        and os.path.isfile(os.path.join(source, name))), key=natural_key)
+        if not names:
+            self.report({'ERROR'}, "No images found")
+            return {'CANCELLED'}
+
+        was_empty = len(take.frames) == 0
+        index = len(take.frames) if self.position == 'END' else min(take.cursor, len(take.frames))
+        first_index = index
+        failed = 0
+        for name in names:
+            path = os.path.join(source, name)
+            extension = os.path.splitext(name)[1].lower()
+            try:
+                if extension in (".png", ".jpg", ".jpeg"):
+                    new = new_name(scene, ".jpg" if extension == ".jpeg" else extension)
+                    shutil.copyfile(path, os.path.join(target, new))
+                else:  # convert to the format of the take
+                    array = load_frame(path)
+                    if array is None:
+                        raise RuntimeError("empty image")
+                    new = store(scene, array)
+            except (OSError, RuntimeError):
+                failed += 1
+                continue
+            rt.syncing = True
+            try:
+                frame = take.frames.add()
+                frame.name = new
+                frame.hold = take.default_hold
+                take.frames.move(len(take.frames) - 1, index)
+            finally:
+                rt.syncing = False
+            index += 1
+        imported = index - first_index
+        if imported == 0:
+            self.report({'ERROR'}, "None of the images could be read")
+            return {'CANCELLED'}
+
+        first = load_frame(frame_path(scene, take.frames[first_index]))
+        if first is not None:
+            cache_put(frame_path(scene, take.frames[first_index]), first)
+            if was_empty:
+                match_render_settings(scene, first)
+            if not liveview.is_connected():
+                # without a camera the view takes the size of the images
+                liveview.view_image(first.shape[1], first.shape[0])
+        # decode the frame that is shown next right away, the others on demand
+        last_path = frame_path(scene, take.frames[index - 1])
+        if last_path not in rt.arrays:
+            last = load_frame(last_path)
+            if last is not None:
+                cache_put(last_path, last)
+        liveview.show_view(context)
+        sync_sequencer(scene)
+        if self.position == 'END' and liveview.is_connected():
+            take.cursor = len(take.frames)
+        else:
+            take.cursor = index - 1
+        sync_cursor_to_timeline(scene)
+        message = "Imported %d images" % imported
+        if failed:
+            message += ", %d could not be read" % failed
+        self.report({'WARNING'} if failed else {'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -521,6 +644,7 @@ class SM_PT_take(Panel):
         row.operator("stopmotion.reshoot", text="Reshoot", icon='FILE_REFRESH')
         row.operator("stopmotion.delete", text="Delete", icon='TRASH')
         row.operator("stopmotion.restore", text="Restore", icon='LOOP_BACK')
+        layout.operator("stopmotion.import_images", icon='IMPORT')
         layout.operator("stopmotion.scan", icon='FILE_FOLDER')
 
 
@@ -533,6 +657,7 @@ classes = (
     SM_OT_delete,
     SM_OT_restore,
     SM_OT_scan,
+    SM_OT_import_images,
     SM_PT_take,
 )
 
