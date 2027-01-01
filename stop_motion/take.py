@@ -151,6 +151,10 @@ def sync_sequencer(scene, appended=False):
     rt.syncing = True
     try:
         editor = scene.sequence_editor_create()
+        # Blender 5: the Sequencer shows the scene picked in the workspace
+        workspace = bpy.context.workspace
+        if workspace is not None and getattr(workspace, "sequencer_scene", scene) is None:
+            workspace.sequencer_scene = scene
         strip = find_strip(scene)
         if strip is not None and not appended:
             editor.strips.remove(strip)
