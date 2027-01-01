@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import stop_motion  # noqa: E402
-from stop_motion import guides, liveview, take, view  # noqa: E402,F401
+from stop_motion import controls, guides, liveview, take, view  # noqa: E402,F401
 
 WIDTH, HEIGHT = 64, 48
 

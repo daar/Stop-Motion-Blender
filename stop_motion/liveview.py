@@ -31,6 +31,7 @@ class Runtime:
     enum_cache = {}  # keeps python references to the dynamic enum strings
     compose = None  # function(context, rect) drawing the picture, set by view.py
     overlays = []  # functions(context, rect) drawn on top of the picture
+    connect_hooks = []  # functions(context) called after a camera was connected
 
 
 rt = Runtime
@@ -133,6 +134,8 @@ def connect(context):
         new_feed.stop()
         return error
     attach_feed(context, new_feed)
+    for hook in rt.connect_hooks:
+        hook(context)
     return None
 
 

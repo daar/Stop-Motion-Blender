@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 
 from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
-                    test, liveview, take)
+                    test, controls, liveview, take)
 from stop_motion import feed as feed_module
 
 RED, GREEN, BLUE, WHITE = (220, 30, 20), (20, 200, 40), (10, 40, 230), (250, 250, 250)
@@ -362,6 +362,68 @@ def real_feed_reports_bad_device():
     assert source.wait_frames(1, timeout=10.0) == []
     assert source.error
     source.stop()
+
+
+V4L2_OUTPUT = """
+User Controls
+
+                     brightness 0x00980900 (int)    : min=-64 max=64 step=1 default=0 value=12 flags=has-min-max
+        white_balance_automatic 0x0098090c (bool)   : default=1 value=1
+           power_line_frequency 0x00980918 (menu)   : min=0 max=2 default=2 value=1 (50 Hz)
+				0: Disabled
+				1: 50 Hz
+				2: 60 Hz
+      white_balance_temperature 0x0098091a (int)    : min=2800 max=6500 step=10 default=4600 value=4600 flags=inactive, has-min-max
+
+Camera Controls
+
+                  auto_exposure 0x009a0901 (menu)   : min=0 max=3 default=3 value=3 (Aperture Priority Mode)
+				1: Manual Mode
+				3: Aperture Priority Mode
+         exposure_time_absolute 0x009a0902 (int)    : min=10 max=625 step=1 default=156 value=156 flags=inactive, has-min-max
+                    some_button 0x009a0999 (button) : flags=write-only, execute-on-write
+"""
+
+
+@test
+def camera_controls_are_parsed():
+    found = {c["name"]: c for c in controls.parse_controls(V4L2_OUTPUT)}
+    assert list(found) == ["brightness", "white_balance_automatic", "power_line_frequency",
+                           "white_balance_temperature", "auto_exposure", "exposure_time_absolute"]
+    brightness = found["brightness"]
+    assert (brightness["kind"], brightness["min"], brightness["max"], brightness["value"],
+            brightness["inactive"]) == ("int", -64, 64, 12, False)
+    assert found["white_balance_automatic"]["kind"] == "bool"
+    assert found["white_balance_automatic"]["value"] == 1
+    assert found["white_balance_temperature"]["inactive"]
+    assert found["power_line_frequency"]["menu"] == [(0, "Disabled"), (1, "50 Hz"), (2, "60 Hz")]
+    assert found["auto_exposure"]["menu"] == [(1, "Manual Mode"), (3, "Aperture Priority Mode")]
+    assert found["auto_exposure"]["value"] == 3
+
+
+@test
+def camera_controls_are_stored_and_restored():
+    scene = fresh_scene()
+    found = controls.parse_controls(V4L2_OUTPUT)
+    assert controls.sync_controls(scene, found, restore=True) == [], "nothing stored yet"
+    stored = scene.sm_controls
+    assert stored["brightness"].value == 12 and stored["white_balance_automatic"].on
+    assert stored["power_line_frequency"].choice == "1"
+    assert stored["exposure_time_absolute"].inactive
+    # the animator changed settings in an earlier session (no camera involved here)
+    controls.rt.applying = True
+    stored["brightness"].value = 30
+    stored["auto_exposure"].choice = "1"
+    stored["white_balance_automatic"].on = False
+    controls.rt.applying = False
+    # the camera comes back with its own values: the stored ones must be put back
+    to_apply = controls.sync_controls(scene, controls.parse_controls(V4L2_OUTPUT), restore=True)
+    assert sorted(to_apply) == [("auto_exposure", 1), ("brightness", 30),
+                                ("white_balance_automatic", 0)], to_apply
+    assert scene.sm_controls["brightness"].value == 30
+    # without restore the camera wins
+    controls.sync_controls(scene, controls.parse_controls(V4L2_OUTPUT), restore=False)
+    assert scene.sm_controls["brightness"].value == 12
 
 
 @test
