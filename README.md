@@ -7,7 +7,9 @@ view of the camera with onion skinning, frame capture, review and playback, all 
 Editor. The captured frames end up in the Video Sequencer, so the film can be edited, given sound
 and rendered with the tools Blender already has.
 
-> Work in progress. Things may still change; suggestions, issues and forks are welcome.
+![The add-on in the Image Editor: a captured frame with the three frames before it as onion skin](images/stop-motion.png)
+
+> Suggestions, issues and forks are welcome.
 
 Requires Blender 5.0 or newer (developed and tested on 5.2), Linux, `ffmpeg` and `v4l-utils`.
 See [INSTALL](INSTALL) for the setup.
@@ -104,9 +106,11 @@ The keys can be changed in the Blender preferences under Keymap (search for "sto
 
 Compared to a dedicated program such as Dragonframe, these are still missing: DSLR and mirrorless
 cameras as live view (they can take the high-res picture, the live view needs a webcam or a
-capture card), macOS and
-Windows, lighting (DMX) and motion control, stereoscopic shooting, dialogue
-track reading, video files as reference layer and multiple exposures per frame.
+capture card), macOS and Windows, lighting (DMX) and motion control, stereoscopic shooting,
+dialogue track reading, video files as reference layer and multiple exposures per frame.
+
+High-res capture has been tested with a stand-in for the capture command and with files dropped in
+a watched directory, not yet with a real camera through gphoto2.
 
 ## Development
 

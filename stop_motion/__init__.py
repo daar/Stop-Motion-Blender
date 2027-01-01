@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Stop Motion",
-    "description": "Stop motion animation tools: live view, onion skinning, frame capture and review",
+    "description": "Shoot stop motion animation: live view, onion skin, capture, review, 3D draft, sound, export",
     "author": "Darius Blaszyk",
-    "version": (0, 1, 0),
+    "version": (1, 0, 0),
     "blender": (5, 0, 0),
-    "location": "Image Editor > Sidebar (N) > Stop Motion",
+    "location": "Image Editor and 3D Viewport > Sidebar (N) > Stop Motion",
     "warning": "",
     "doc_url": "https://github.com/daar/Stop-Motion-Blender/wiki",
     "tracker_url": "https://github.com/daar/Stop-Motion-Blender/issues",
