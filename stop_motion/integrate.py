@@ -203,6 +203,16 @@ def build_compositor(scene, clip, setup):
         links.new(keying.outputs['Image'], over.inputs['Foreground'])
         picture = over.outputs['Image']
         column += 2
+    elif setup == 'OVERLAY':
+        render = add('CompositorNodeRLayers', "3D and Drawings", column)
+        render.location.y = -420.0
+        render.scene = scene
+        over = add('CompositorNodeAlphaOver', "Over Take", column + 1)
+        links.new(picture, over.inputs['Background'])
+        links.new(render.outputs['Image'], over.inputs['Foreground'])
+        picture = over.outputs['Image']
+        column += 2
+        scene.render.film_transparent = True
     output = add('NodeGroupOutput', "", column)
     links.new(picture, output.inputs[0])
     viewer = add('CompositorNodeViewer', "", column)
@@ -223,7 +233,9 @@ class SM_OT_compositor(TakeOperator, Operator):
         name="Setup",
         items=(('PLATE', "Plain", "The take as it is, ready to add nodes to"),
                ('KEYING', "Keying", "Key the screen colour out and put the picture over a background"),
-               ('STABILIZE', "Stabilize", "Apply the 2D stabilisation set up in the Movie Clip Editor")))
+               ('STABILIZE', "Stabilize", "Apply the 2D stabilisation set up in the Movie Clip Editor"),
+               ('OVERLAY', "3D Over Take", "Render the 3D scene, Grease Pencil drawings included, "
+                "over the take")))
 
     def execute(self, context):
         scene = context.scene
@@ -258,6 +270,8 @@ class SM_PT_integrate(Panel):
         col.label(text="Compositor")
         col.operator("stopmotion.compositor", text="Plain", icon='NODE_COMPOSITING').setup = 'PLATE'
         col.operator("stopmotion.compositor", text="Stabilize", icon='CON_TRACKTO').setup = 'STABILIZE'
+        col.operator("stopmotion.compositor", text="3D and Drawings Over Take",
+                     icon='OUTLINER_OB_GREASEPENCIL').setup = 'OVERLAY'
         col.prop(settings, "key_color")
         col.prop(settings, "background_color")
         col.operator("stopmotion.compositor", text="Keying", icon='IMAGE_ALPHA').setup = 'KEYING'

@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 
 from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
-                    test, controls, integrate, liveview, take)
+                    test, controls, integrate, liveview, sketch, take)
 from stop_motion import feed as feed_module
 
 RED, GREEN, BLUE, WHITE = (220, 30, 20), (20, 200, 40), (10, 40, 230), (250, 250, 250)
@@ -572,6 +572,51 @@ def keying_through_the_compositor():
     scene.sm_export.through_compositor = False
     bpy.ops.stopmotion.render_movie()
     check_color(movie_pixel(movie, 4, 4), (0, 255, 0), "plain take", tolerance=25)
+
+
+@test
+def grease_pencil_drawing_over_the_take():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for _frame in range(2):
+        capture(scene, fake, BLUE)
+    for obj in list(scene.objects):  # keep only the camera of the default scene
+        if obj.type != 'CAMERA':
+            bpy.data.objects.remove(obj)
+    assert bpy.ops.stopmotion.grease_pencil() == {'FINISHED'}
+    drawing = bpy.data.objects[sketch.DRAWING_NAME]
+    assert drawing.type == 'GREASEPENCIL' and drawing.parent == scene.camera
+    assert tuple(drawing.location) == (0.0, 0.0, -5.0), "in front of the lens"
+    assert scene.camera.data.background_images[0].clip == integrate.find_clip()
+    assert bpy.context.view_layer.objects.active == drawing
+    bpy.ops.stopmotion.grease_pencil()
+    assert len([o for o in scene.objects if o.type == 'GREASEPENCIL']) == 1, "set up only once"
+
+    # draw a fat horizontal line across the middle, on the first frame
+    layer = drawing.data.layers[0]
+    frame = layer.frames.new(1)
+    frame.drawing.add_strokes([2])
+    stroke = frame.drawing.strokes[0]
+    stroke.points[0].position = (-3.0, 0.0, 0.0)
+    stroke.points[1].position = (3.0, 0.0, 0.0)
+    for point in stroke.points:
+        point.radius = 0.4
+    assert bpy.ops.stopmotion.compositor(setup='OVERLAY') == {'FINISHED'}
+    assert scene.render.film_transparent
+    if not shutil.which("ffmpeg"):
+        return
+    movie = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "drawn.mp4")
+    scene.sm_export.movie_path = movie
+    scene.sm_export.quality = 'LOSSLESS'
+    try:
+        bpy.ops.stopmotion.render_movie()
+    except RuntimeError as error:
+        print("        (render skipped: %s)" % str(error).strip()[:80])
+        return
+    check_color(movie_pixel(movie, 32, 4), BLUE, "the take shows where nothing is drawn", tolerance=25)
+    line = movie_pixel(movie, 32, 24)
+    assert max(line) < 60, "the drawn line is rendered over the take: %s" % (line,)
 
 
 V4L2_OUTPUT = """

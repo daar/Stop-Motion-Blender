@@ -12,7 +12,7 @@ import bpy
 import gpu
 
 from common import (TESTS, check_color, connect_fake, finish, fresh_scene, halves, report, solid,
-                    test, guides, liveview, take, view)
+                    test, guides, liveview, sketch, take, view)
 import stop_motion
 
 RED, GREEN, BLUE = (220, 30, 20), (20, 200, 40), (10, 40, 230)
@@ -630,6 +630,147 @@ def reference_sequence_follows_the_frames():
         bpy.ops.stopmotion.capture()
     saved = take.load_frame(take.frame_path(scene, scene.sm_take.frames[3]))
     assert (saved[..., :3] == 0).all(), "the reference is never captured"
+
+
+def screen_pixel(u, v):
+    """Colour on the screen at (u, v) of the picture, from a screenshot."""
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "screen.png")
+    with bpy.context.temp_override(window=Gui.window):
+        bpy.ops.screen.screenshot(filepath=path)
+    array = take.load_frame(path)
+    with override():
+        x0, y0, x1, y1 = liveview.view_rect(bpy.context)
+    x = Gui.region.x + int(x0 + (x1 - x0) * u)
+    y = Gui.region.y + int(y0 + (y1 - y0) * v)
+    return tuple(int(c) for c in array[array.shape[0] - 1 - y, x, :3])
+
+
+@test
+def sketch_is_drawn_over_the_live_view():
+    scene, fake = start(solid((0, 0, 0)))
+    space = Gui.area.spaces.active
+    with override():
+        assert bpy.ops.stopmotion.sketch(tool='DRAW') == {'FINISHED'}
+    layer = sketch.sketch_layer(space, create=False)
+    assert layer is not None and space.annotation.name == sketch.SKETCH_NAME
+    layer.color = (1.0, 1.0, 1.0)
+    layer.thickness = 10
+    scene.frame_set(1)
+    stroke = layer.frames.new(1).strokes.new()
+    stroke.display_mode = '2DSPACE'
+    stroke.points.add(2)
+    stroke.points[0].co = (0.1, 0.5, 0.0)
+    stroke.points[1].co = (0.9, 0.5, 0.0)
+    look()
+    yield 0.4
+    on_line, off_line = screen_pixel(0.5, 0.5), screen_pixel(0.5, 0.8)
+    assert min(on_line) > 150, "the sketch shows over the live view: %s" % (on_line,)
+    assert max(off_line) < 40, "and only where it was drawn: %s" % (off_line,)
+    with override():
+        bpy.ops.stopmotion.capture()
+    saved = take.load_frame(take.frame_path(scene, scene.sm_take.frames[0]))
+    assert (saved[..., :3] == 0).all(), "sketches are never captured"
+    with override():
+        assert bpy.ops.stopmotion.sketch_clear(scope='ALL') == {'FINISHED'}
+    assert len(layer.frames) == 0
+    look()
+    yield 0.4
+    assert max(screen_pixel(0.5, 0.5)) < 40, "cleared"
+
+
+def mouse(kind, value, u, v):
+    with override():
+        x0, y0, x1, y1 = liveview.view_rect(bpy.context)
+    x = Gui.region.x + int(x0 + (x1 - x0) * u)
+    y = Gui.region.y + int(y0 + (y1 - y0) * v)
+    Gui.window.event_simulate(type=kind, value=value, x=x, y=y)
+
+
+@test
+def sketching_with_the_mouse():
+    scene, fake = start(solid((0, 0, 0)))
+    space = Gui.area.spaces.active
+    mouse('MOUSEMOVE', 'NOTHING', 0.2, 0.5)
+    yield 0.1
+    with override():
+        assert bpy.ops.stopmotion.sketch('INVOKE_DEFAULT', tool='DRAW') == {'RUNNING_MODAL'}
+    layer = sketch.sketch_layer(space, create=False)
+    layer.color = (1.0, 1.0, 1.0)
+    layer.thickness = 10
+    assert sketch.rt.tool == 'DRAW'
+    mouse('LEFTMOUSE', 'PRESS', 0.2, 0.5)
+    for step in range(1, 13):
+        mouse('MOUSEMOVE', 'NOTHING', 0.2 + 0.05 * step, 0.5)
+    yield 0.3  # halfway, button still down: the stroke shows while it is drawn
+    assert min(screen_pixel(0.5, 0.5)) > 150, "the stroke is visible while drawing"
+    mouse('LEFTMOUSE', 'RELEASE', 0.8, 0.5)
+    yield 0.2
+    frame = sketch.frame_at(layer, scene.frame_current)
+    assert len(frame.strokes) == 1 and len(frame.strokes[0].points) >= 10
+    xs = [point.co[0] for point in frame.strokes[0].points]
+    assert abs(xs[0] - 0.2) < 0.02 and abs(xs[-1] - 0.8) < 0.02, "stored in picture coordinates"
+    assert max(screen_pixel(0.5, 0.8)) < 40, "nothing where nothing was drawn"
+
+    # a second stroke, then rub the first one out
+    mouse('LEFTMOUSE', 'PRESS', 0.2, 0.2)
+    mouse('MOUSEMOVE', 'NOTHING', 0.5, 0.2)
+    mouse('MOUSEMOVE', 'NOTHING', 0.8, 0.2)
+    mouse('LEFTMOUSE', 'RELEASE', 0.8, 0.2)
+    yield 0.2
+    assert len(frame.strokes) == 2
+    with override():
+        bpy.ops.stopmotion.sketch('INVOKE_DEFAULT', tool='ERASE')  # switches the running tool
+    assert sketch.rt.tool == 'ERASE'
+    mouse('LEFTMOUSE', 'PRESS', 0.5, 0.5)
+    mouse('LEFTMOUSE', 'RELEASE', 0.5, 0.5)
+    yield 0.2
+    assert len(frame.strokes) == 1, "the stroke under the cursor is erased"
+    assert max(screen_pixel(0.5, 0.5)) < 40 and min(screen_pixel(0.5, 0.2)) > 150
+
+    # the keypad still works while sketching, and Esc ends it
+    press('NUMPAD_ENTER')
+    yield 0.2
+    assert len(scene.sm_take.frames) == 1
+    press('ESC')
+    yield 0.2
+    assert sketch.rt.tool is None
+
+
+@test
+def sketches_belong_to_their_frame():
+    scene, fake = start(solid((0, 0, 0)))
+    for _frame in range(3):
+        capture(fake, (0, 0, 0))
+    space = Gui.area.spaces.active
+    with override():
+        bpy.ops.stopmotion.sketch(tool='DRAW')
+    layer = sketch.sketch_layer(space, create=False)
+    layer.color = (1.0, 1.0, 1.0)
+    layer.thickness = 10
+
+    def line(frame_number, v):
+        stroke = layer.frames.new(frame_number).strokes.new()
+        stroke.display_mode = '2DSPACE'
+        stroke.points.add(2)
+        stroke.points[0].co = (0.1, v, 0.0)
+        stroke.points[1].co = (0.9, v, 0.0)
+
+    line(2, 0.3)  # drawn on the second frame
+    line(3, 0.7)  # and another on the third
+    seen = {}
+    for cursor in range(4):
+        scene.sm_take.cursor = cursor
+        look()
+        yield 0.3
+        seen[cursor] = (min(screen_pixel(0.5, 0.3)) > 150, min(screen_pixel(0.5, 0.7)) > 150)
+    assert seen[0] == (False, False), "nothing before the first sketch"
+    assert seen[1] == (True, False) and seen[2] == (False, True), seen
+    assert seen[3] == (False, True), "the last sketch stays for the live view"
+    with override():
+        bpy.ops.stopmotion.sketch_clear(scope='FRAME')  # on live: removes the shown (third) sketch
+    numbers = [f.frame_number for f in layer.frames]
+    assert 3 not in numbers and 2 in numbers, numbers
 
 
 WHITE = (255, 255, 255)

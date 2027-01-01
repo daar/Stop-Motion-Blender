@@ -25,7 +25,7 @@ class Runtime:
     shader = None
     offscreen = None
     picture_valid = False
-    draw_handle = None
+    draw_handles = []
     devices = []
     modes = {}
     enum_cache = {}  # keeps python references to the dynamic enum strings
@@ -302,10 +302,17 @@ def compose_live(context, rect):
     return True
 
 
-def draw():
+def is_view(space):
+    return space is not None and space.image is not None and space.image.name == IMAGE_NAME
+
+
+def draw_picture():
+    """Draws the picture. Runs in the view space of the editor (the image is
+    the unit square) and before Blender draws annotations, so that sketches
+    end up on top of the picture."""
     context = bpy.context
     space = context.space_data
-    if space is None or space.image is None or space.image.name != IMAGE_NAME:
+    if not is_view(space):
         return
     # The picture is first composed in an off-screen buffer at camera
     # resolution, where all blending happens on the sRGB values of the
@@ -328,14 +335,21 @@ def draw():
         offscreen.unbind()
         framebuffer.bind()
         gpu.state.viewport_set(*viewport)
-        gpu.state.depth_test_set(depth_test)
-    rect = view_rect(context)
     # when nothing could be drawn (a frame that is still being decoded) the
     # previous picture stays, which avoids flicker
     rt.picture_valid = rt.picture_valid or drawn
     if rt.picture_valid:
-        draw_texture(offscreen.texture_color, rect, flip=False, to_linear=True,
+        draw_texture(offscreen.texture_color, UNIT_RECT, flip=False, to_linear=True,
                      clipping=rt.show_clipping(context) if rt.show_clipping else False)
+    gpu.state.depth_test_set(depth_test)
+
+
+def draw_overlays():
+    """Draws guides and status text, in pixels, on top of everything."""
+    context = bpy.context
+    if not is_view(context.space_data):
+        return
+    rect = view_rect(context)
     for overlay in rt.overlays:
         overlay(context, rect)
 
@@ -420,7 +434,10 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.sm_camera = PointerProperty(type=SMCameraSettings)
-    rt.draw_handle = bpy.types.SpaceImageEditor.draw_handler_add(draw, (), 'WINDOW', 'POST_PIXEL')
+    rt.draw_handles = [
+        bpy.types.SpaceImageEditor.draw_handler_add(draw_picture, (), 'WINDOW', 'POST_VIEW'),
+        bpy.types.SpaceImageEditor.draw_handler_add(draw_overlays, (), 'WINDOW', 'POST_PIXEL'),
+    ]
     bpy.app.handlers.load_post.append(on_load)
     refresh_devices()
 
@@ -428,9 +445,9 @@ def register():
 def unregister():
     disconnect()
     bpy.app.handlers.load_post.remove(on_load)
-    if rt.draw_handle is not None:
-        bpy.types.SpaceImageEditor.draw_handler_remove(rt.draw_handle, 'WINDOW')
-        rt.draw_handle = None
+    for handle in rt.draw_handles:
+        bpy.types.SpaceImageEditor.draw_handler_remove(handle, 'WINDOW')
+    rt.draw_handles = []
     rt.shader = None
     rt.offscreen = None
     del bpy.types.Scene.sm_camera
