@@ -12,7 +12,7 @@ import bpy
 import gpu
 
 from common import (TESTS, check_color, connect_fake, finish, fresh_scene, halves, report, solid,
-                    test, liveview, take, view)
+                    test, guides, liveview, take, view)
 import stop_motion
 
 RED, GREEN, BLUE = (220, 30, 20), (20, 200, 40), (10, 40, 230)
@@ -442,6 +442,79 @@ def screenshot_shows_the_same_colours():
     # Blender's display encoding is not exactly the sRGB curve (dark tones
     # come out a few levels off, for every image it shows), hence the margin
     check_color(array[array.shape[0] - 1 - y, x], mix(RED, BLUE, 0.5), "screenshot", tolerance=6)
+
+
+WHITE = (255, 255, 255)
+
+
+@test
+def aspect_mask_darkens_outside_the_frame():
+    scene, fake = start(solid(WHITE))  # the fake camera is 4:3
+    g = scene.sm_guides
+    g.show_mask = True
+    g.mask_opacity = 1.0
+    g.mask_aspect = '2.39'  # wider than the camera: bars above and below
+    top, center, bottom, left = look(((0.5, 0.95), CENTER, (0.5, 0.05), (0.03, 0.5)))
+    check_color(top, (0, 0, 0), "above the frame")
+    check_color(bottom, (0, 0, 0), "below the frame")
+    check_color(center, WHITE, "inside the frame")
+    check_color(left, WHITE, "inside the frame, at the side")
+    g.mask_aspect = '1:1'  # narrower: bars left and right
+    top, center, left, right = look(((0.5, 0.95), CENTER, (0.03, 0.5), (0.97, 0.5)))
+    check_color(left, (0, 0, 0), "left of the frame")
+    check_color(right, (0, 0, 0), "right of the frame")
+    check_color(top, WHITE, "inside the frame, at the top")
+    g.mask_opacity = 0.5
+    check_color(look(((0.03, 0.5),))[0], (128, 128, 128), "half opacity", tolerance=4)
+    g.show_mask = False
+    check_color(look(((0.03, 0.5),))[0], WHITE, "mask off")
+
+
+@test
+def mask_geometry():
+    def same(actual, expected):
+        return all(abs(a - e) < 1e-6 for a, e in zip(actual, expected))
+    assert same(guides.mask_rect((0, 0, 400, 300), 4 / 3, 2.0), (0, 50, 400, 250))
+    assert same(guides.mask_rect((0, 0, 400, 300), 4 / 3, 1.0), (50, 0, 350, 300))
+    assert same(guides.mask_rect((0, 0, 400, 300), 4 / 3, 4 / 3), (0, 0, 400, 300))
+    assert same(guides.inset((0, 0, 100, 200), 0.9), (5, 10, 95, 190))
+
+
+@test
+def grid_and_centre_cross_are_drawn():
+    scene, fake = start(solid((0, 0, 0)))
+    g = scene.sm_guides
+    g.color = (1.0, 1.0, 1.0, 1.0)
+    third, between = (1 / 3, 0.4), (0.45, 0.4)
+    assert not close_to(look((third,))[0], WHITE), "no guides by default"
+    g.show_grid = True
+    on_line, off_line = look((third, between))
+    check_color(on_line, WHITE, "grid line at one third")
+    check_color(off_line, (0, 0, 0), "between the grid lines")
+    g.grid_columns = 2
+    check_color(look((third,))[0], (0, 0, 0), "two columns: no line at one third")
+    check_color(look(((0.5, 0.4),))[0], WHITE, "two columns: line in the middle")
+    g.show_grid = False
+    g.show_center = True
+    check_color(look((CENTER,))[0], WHITE, "centre cross")
+    g.show_center = False
+    g.show_safe = True
+    g.safe_action = 0.8
+    g.safe_title = 0.6
+    check_color(look(((0.1, 0.5),))[0], WHITE, "action safe outline")
+    check_color(look(((0.2, 0.5),))[0], WHITE, "title safe outline")
+
+
+@test
+def guides_are_not_captured():
+    scene, fake = start(solid(WHITE))
+    g = scene.sm_guides
+    g.show_mask = g.show_grid = g.show_center = True
+    g.mask_opacity = 1.0
+    with override():
+        bpy.ops.stopmotion.capture()
+    saved = take.load_frame(take.frame_path(scene, scene.sm_take.frames[0]))
+    assert (saved[..., :3] == 255).all(), "the saved frame is the clean camera picture"
 
 
 @test

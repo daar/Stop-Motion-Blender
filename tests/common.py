@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import stop_motion  # noqa: E402
-from stop_motion import liveview, take, view  # noqa: E402,F401
+from stop_motion import guides, liveview, take, view  # noqa: E402,F401
 
 WIDTH, HEIGHT = 64, 48
 
@@ -78,7 +78,7 @@ def fresh_scene(reload=True):
     if not reload:
         take.rt.syncing = True
         try:
-            for group in (scene.sm_take, scene.sm_view, scene.sm_camera):
+            for group in (scene.sm_take, scene.sm_view, scene.sm_camera, scene.sm_guides):
                 for prop in group.bl_rna.properties:
                     if prop.type == 'COLLECTION':
                         getattr(group, prop.identifier).clear()
