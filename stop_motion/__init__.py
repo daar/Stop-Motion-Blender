@@ -16,8 +16,8 @@ if "bpy" in locals():
     for module in modules:
         importlib.reload(module)
 else:
-    from . import feed, liveview, take, view, guides, controls, export, integrate, sketch, hires
-    modules = (feed, liveview, take, view, guides, controls, export, integrate, sketch, hires)
+    from . import feed, liveview, take, view, guides, controls, export, integrate, sketch, hires, draft
+    modules = (feed, liveview, take, view, guides, controls, export, integrate, sketch, hires, draft)
 
 import bpy
 

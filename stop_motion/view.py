@@ -26,6 +26,7 @@ class Runtime:
     auto_toggle_time = 0.0
     keymaps = []
     reference_files = None  # image paths of the reference, None: not listed yet
+    layers = []  # functions(scene, rect, frame index) drawing extra layers over the picture
 
 
 rt = Runtime
@@ -244,6 +245,9 @@ def compose(context, rect):
             liveview.draw_texture(base, rect)
         else:
             draw_blend(base, previous, rect, view.blend_mode, view.onion_opacity)
+    if not view.show_clipping:
+        for layer in rt.layers:
+            layer(scene, rect, base_index)
     if view.show_reference and not view.show_clipping:
         draw_reference(scene, rect, base_index)
     return True

@@ -12,7 +12,7 @@ import bpy
 import gpu
 
 from common import (TESTS, check_color, connect_fake, finish, fresh_scene, halves, report, solid,
-                    test, guides, liveview, sketch, take, view)
+                    test, draft, guides, integrate, liveview, sketch, take, view)
 import stop_motion
 
 RED, GREEN, BLUE = (220, 30, 20), (20, 200, 40), (10, 40, 230)
@@ -929,6 +929,368 @@ def picture_stays_while_a_frame_is_decoded():
 # ------------------------------------------------------------------------
 #    runner: driven by a timer so that Blender's event loop keeps running
 # ------------------------------------------------------------------------
+
+def back_to_image_editor():
+    """After a test that turned the area into another editor."""
+    Gui.area.type = 'IMAGE_EDITOR'
+    Gui.region = next(r for r in Gui.area.regions if r.type == 'WINDOW')
+    Gui.area.spaces.active.show_region_ui = False
+
+
+def only_objects(scene, keep=()):
+    """Hide everything else from the render; returns how to undo it."""
+    hidden = [obj for obj in scene.objects if obj not in keep and not obj.hide_render]
+    for obj in hidden:
+        obj.hide_render = True
+
+    def undo():
+        for obj in hidden:
+            obj.hide_render = False
+    return undo
+
+
+@test
+def draft_of_a_3d_scene_guides_the_animation():
+    import numpy as np
+    scene, fake = start(solid((100, 100, 100)))
+    # the 3D draft: a box that crosses the picture in 7 frames, seen from above
+    camera_before = scene.camera
+    data = bpy.data.cameras.new("Draft Test Camera")
+    data.type = 'ORTHO'
+    data.ortho_scale = 8.0
+    camera = bpy.data.objects.new("Draft Test Camera", data)
+    camera.location = (0.0, 0.0, 10.0)
+    mesh = bpy.data.meshes.new("Draft Test Box")
+    half = 0.5
+    mesh.from_pydata([(-half, -half, 0), (half, -half, 0), (half, half, 0), (-half, half, 0)],
+                     [], [(0, 1, 2, 3)])
+    box = bpy.data.objects.new("Puppet", mesh)
+    still = bpy.data.objects.new("Set", mesh.copy())
+    still.location = (0.0, 1.5, 0.0)
+    for obj in (camera, box, still):
+        scene.collection.objects.link(obj)
+    scene.camera = camera
+    undo = only_objects(scene, keep=(camera, box, still))
+    try:
+        for frame, x in ((1, -3.0), (7, 3.0)):
+            box.location = (x, 0.0, 0.0)
+            box.keyframe_insert("location", frame=frame)
+        for curve in box.animation_data.action.fcurves if hasattr(
+                box.animation_data.action, "fcurves") else ():
+            for key in curve.keyframe_points:
+                key.interpolation = 'LINEAR'
+        if not hasattr(box.animation_data.action, "fcurves"):
+            for layer in box.animation_data.action.layers:
+                for strip in layer.strips:
+                    for bag in strip.channelbags:
+                        for curve in bag.fcurves:
+                            for key in curve.keyframe_points:
+                                key.interpolation = 'LINEAR'
+        dr = scene.sm_draft
+        dr.scale = 100
+        with override():
+            assert bpy.ops.stopmotion.draft_range() == {'FINISHED'}
+        assert (dr.frame_start, dr.frame_end) == (1, 7), "range taken from the keyframes"
+        before = (scene.render.engine, scene.render.film_transparent,
+                  scene.render.resolution_percentage, scene.render.filepath)
+        with override():
+            assert bpy.ops.stopmotion.draft_render() == {'FINISHED'}
+        assert (scene.render.engine, scene.render.film_transparent,
+                scene.render.resolution_percentage, scene.render.filepath) == before
+        assert sorted(os.listdir(draft.draft_dir(scene))) == [
+            "%04d.png" % n for n in range(1, 8)] + ["steps.json"]
+
+        # only what moves gets a path; one position per frame
+        steps = draft.load_steps(scene)
+        assert [path["name"] for path in steps["paths"]] == ["Puppet"], steps["paths"]
+        points = steps["paths"][0]["points"]
+        assert len(points) == 7
+        for number, (u, v) in enumerate(points):
+            assert abs(u - (0.125 + 0.125 * number)) < 0.002 and abs(v - 0.5) < 0.002, (number, u, v)
+
+        # live view, nothing shot yet: the draft of frame 1 lies over the camera picture
+        dr.show_steps = False
+        dr.opacity = 1.0
+        look()
+        yield 0.3
+        at = lambda frame: (0.125 + 0.125 * (frame - 1), 0.5)
+        box_now, box_later, empty, set_piece = look((at(1), at(4), (0.9, 0.85), (0.5, 0.5 + 1.5 / 4.5)))
+        check_color(empty, (100, 100, 100), "the draft is transparent where nothing is")
+        assert max(box_now) > 150, "the box of frame 1 is drawn: %s" % (box_now,)
+        check_color(box_later, (100, 100, 100), "and not where it is in frame 4")
+        assert max(set_piece) > 150, "things that do not move are part of the draft too"
+        dr.opacity = 0.5
+        half_box = look((at(1),))[0]
+        check_color(half_box, mix((100, 100, 100), box_now, 0.5), "draft at half opacity", tolerance=4)
+
+        # every captured frame moves the draft on to the frame that is shot next
+        for _shot in range(3):
+            capture(fake, (100, 100, 100))
+        fake.show(solid((100, 100, 100)))
+        dr.opacity = 1.0
+        look()
+        yield 0.3
+        old_place, new_place = look((at(1), at(4)))
+        check_color(old_place, (100, 100, 100), "after 3 frames the box of frame 1 is gone")
+        assert max(new_place) > 150, "the box of frame 4 is shown: %s" % (new_place,)
+        # and stepping back shows the draft the frame was shot to
+        scene.sm_take.cursor = 1
+        look()
+        yield 0.3
+        assert max(look((at(2),))[0]) > 150, "draft of frame 2 over captured frame 2"
+        scene.sm_take.cursor = 3
+
+        # the steps: where the puppet has to be in this frame, and the frames around it
+        marks = draft.step_marks(scene, 3)
+        assert len(marks) == 1 and marks[0]["name"] == "Puppet"
+        assert marks[0]["here"] == points[3]
+        assert [number for number, _u, _v in marks[0]["stretch"]] == [1, 2, 3, 4, 5, 6, 7]
+        dr.steps_before, dr.steps_after = 1, 2
+        assert [n for n, _u, _v in draft.step_marks(scene, 3)[0]["stretch"]] == [3, 4, 5, 6]
+        dr.show = False
+        plain = look((at(4), at(5), (0.9, 0.85)))
+        dr.show_steps = True
+        dr.color = (1.0, 0.0, 0.0)
+        ring, ahead, empty = look((at(4), at(5), (0.9, 0.85)))
+        check_color(plain[0], (100, 100, 100), "no marks when switched off")
+        assert ring[0] > 200 and ring[1] < 60, "mark of this frame: %s" % (ring,)
+        assert ahead[0] > 170 and ahead[1] < 90, "mark of the next frame: %s" % (ahead,)
+        check_color(empty, (100, 100, 100), "nothing elsewhere")
+        scene.sm_view.show_clipping = True
+        assert look((at(4),))[0][1] > 60, "no marks while judging exposure"
+        scene.sm_view.show_clipping = False
+
+        # without a draft nothing is drawn, and a scene without camera is refused
+        with override():
+            bpy.ops.stopmotion.draft_clear()
+        assert os.listdir(draft.draft_dir(scene)) == [] and not draft.load_steps(scene)["paths"]
+        dr.show = True
+        check_color(look((at(4),))[0], (100, 100, 100), "draft removed")
+        scene.camera = None
+        try:
+            with override():
+                bpy.ops.stopmotion.draft_render()
+        except RuntimeError as error:
+            assert "no camera" in str(error)
+        else:
+            raise AssertionError("a draft needs a camera")
+    finally:
+        undo()
+        scene.camera = camera_before
+        for obj in (box, still, camera):
+            bpy.data.objects.remove(obj)
+
+
+def tracking_picture(offset, width=320, height=180):
+    """Grey picture with a high contrast mark, `offset` pixels to the right."""
+    import numpy as np
+    picture = np.full((height, width, 4), 255, np.uint8)
+    picture[..., :3] = 110
+    mark = np.array([[0, 1, 1, 0, 1, 0],
+                     [1, 1, 0, 0, 1, 1],
+                     [1, 0, 0, 1, 0, 1],
+                     [0, 0, 1, 1, 1, 0],
+                     [1, 1, 1, 0, 0, 0],
+                     [0, 1, 0, 0, 1, 1]], np.uint8).repeat(5, axis=0).repeat(5, axis=1)
+    top, left = 75, 60 + offset
+    picture[top:top + 30, left:left + 30, :3] = (mark * 235 + 10)[..., None]
+    return picture
+
+
+@test
+def motion_tracking_follows_the_take():
+    scene, fake = start()
+    for number in range(8):  # the mark moves 6 pixels a frame
+        fake.show(tracking_picture(6 * number))
+        with override():
+            assert bpy.ops.stopmotion.capture() == {'FINISHED'}
+    with override():
+        assert bpy.ops.stopmotion.track() == {'FINISHED'}
+    try:
+        assert Gui.area.type == 'CLIP_EDITOR', "the editor became a Movie Clip Editor"
+        clip = integrate.find_clip()
+        assert Gui.area.spaces.active.clip == clip and clip.frame_duration == 8
+        assert tuple(clip.size) == (320, 180)
+        region = next(r for r in Gui.area.regions if r.type == 'WINDOW')
+        scene.frame_set(1)
+        yield 0.2
+        track = clip.tracking.tracks.new(name="Mark", frame=1)
+        track.markers[0].co = (75 / 320, 1 - 90 / 180)  # middle of the mark
+        for other in clip.tracking.tracks:
+            other.select = other == track
+        clip.tracking.tracks.active = track
+        for _frame in range(7):
+            with bpy.context.temp_override(window=Gui.window, area=Gui.area, region=region):
+                assert bpy.ops.clip.track_markers(backwards=False, sequence=False) == {'FINISHED'}
+            yield 0.05
+        markers = {m.frame: m for m in track.markers if not m.mute}
+        assert sorted(markers) == list(range(1, 9)), "tracked on every frame: %s" % sorted(markers)
+        for frame, marker in markers.items():
+            x = marker.co[0] * 320
+            assert abs(x - (75 + 6 * (frame - 1))) < 1.0, "frame %d: mark found at x=%.1f" % (frame, x)
+            assert abs(marker.co[1] * 180 - 90) < 1.0
+
+        # a frame shot later becomes part of the clip, the track is kept
+        back_to_image_editor()
+        fake.show(tracking_picture(48))
+        with override():
+            bpy.ops.stopmotion.goto(target='LIVE')
+            bpy.ops.stopmotion.capture()
+        clip = integrate.find_clip()
+        assert clip.frame_duration == 9 and len(clip.tracking.tracks["Mark"].markers) >= 8
+    finally:
+        back_to_image_editor()
+        with override():
+            bpy.ops.image.view_all(fit_view=True)
+
+
+def screen_colors(points):
+    """Colours on the screen at window pixel positions, from a screenshot."""
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "screen.png")
+    with bpy.context.temp_override(window=Gui.window):
+        bpy.ops.screen.screenshot(filepath=path)
+    picture = take.load_frame(path)
+    height = picture.shape[0]
+    return [tuple(int(c) for c in picture[height - 1 - int(y), int(x), :3]) for x, y in points]
+
+
+@test
+def picture_in_the_3d_viewport():
+    scene, fake = start(solid(RED))
+    # a box in front of the lens, in the middle of the picture
+    camera = scene.camera
+    mesh = bpy.data.meshes.new("Viewport Test Box")
+    mesh.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
+    box = bpy.data.objects.new("Viewport Test Box", mesh)
+    scene.collection.objects.link(box)
+    box.parent = camera
+    box.location = (0.0, 0.0, -10.0)
+    others = [obj for obj in scene.objects if obj not in (box, camera) and not obj.hide_viewport]
+    for obj in others:
+        obj.hide_viewport = True
+    Gui.area.type = 'VIEW_3D'
+    try:
+        space = Gui.area.spaces.active
+        space.region_3d.view_perspective = 'CAMERA'
+        space.overlay.show_overlays = False
+        scene.sm_draft.viewport_opacity = 0.999
+        yield 0.5
+        region = next(r for r in Gui.area.regions if r.type == 'WINDOW')
+        with bpy.context.temp_override(window=Gui.window, area=Gui.area, region=region):
+            x0, y0, x1, y1 = draft.camera_rect(bpy.context)
+        aspect = scene.render.resolution_x / scene.render.resolution_y
+        assert x1 - x0 > 100 and abs((x1 - x0) / (y1 - y0) - aspect) < 0.05, "the camera frame"
+        at = lambda u, v: (region.x + x0 + (x1 - x0) * u, region.y + y0 + (y1 - y0) * v)
+        corners = (at(0.03, 0.05), at(0.97, 0.95))
+        middle = at(0.5, 0.5)
+        outside = (region.x + x0 - 12, region.y + (y0 + y1) / 2)
+        first, second, on_box, beside = screen_colors((*corners, middle, outside))
+        check_color(first, RED, "the live view fills the camera frame", tolerance=8)
+        check_color(second, RED, "up to the opposite corner", tolerance=8)
+        assert not (on_box[0] > 180 and on_box[1] < 70), "the box stays in front: %s" % (on_box,)
+        assert not (beside[0] > 180 and beside[1] < 70), "nothing outside the frame: %s" % (beside,)
+        # the live view keeps running in the viewport
+        fake.show(solid(GREEN))
+        yield 0.4
+        check_color(screen_colors(corners)[0], GREEN, "viewport follows the camera", tolerance=8)
+        # on a captured frame, that frame is shown
+        fake.show(solid(BLUE))
+        with bpy.context.temp_override(window=Gui.window, area=Gui.area, region=region):
+            assert bpy.ops.stopmotion.capture() == {'FINISHED'}, "capturing from the 3D Viewport"
+        fake.show(solid(GREEN))
+        scene.sm_take.cursor = 0
+        yield 0.4
+        check_color(screen_colors(corners)[0], BLUE, "captured frame in the viewport", tolerance=8)
+        scene.sm_draft.viewport_opacity = 0.0
+        yield 0.3
+        assert screen_colors(corners)[0][2] < 120, "switched off"
+        # not when looking around freely
+        scene.sm_draft.viewport_opacity = 0.999
+        space.region_3d.view_perspective = 'PERSP'
+        yield 0.3
+        assert screen_colors(corners)[0][2] < 120, "only through the camera"
+        space.overlay.show_overlays = True
+    finally:
+        for obj in others:
+            obj.hide_viewport = False
+        bpy.data.objects.remove(box)
+        back_to_image_editor()
+        with override():
+            bpy.ops.image.view_all(fit_view=True)
+
+
+@test
+def camera_background_is_hidden_where_the_take_has_no_frame():
+    scene, fake = start()
+    for _frame in range(2):
+        capture(fake, BLUE)
+    with override():
+        assert bpy.ops.stopmotion.camera_background() == {'FINISHED'}
+    background = scene.camera.data.background_images[0]
+    assert scene.frame_current == 3 and not background.show_background_image, \
+        "the frame that is shot next is not in the clip: Blender would draw magenta (frame %d, %s)" % (
+            scene.frame_current, background.show_background_image)
+    scene.frame_set(2)
+    assert background.show_background_image
+    scene.frame_set(3)
+    assert not background.show_background_image
+    capture(fake, RED)
+    scene.frame_set(3)
+    assert background.show_background_image, "now the take has a third frame"
+
+
+@test
+def grease_pencil_drawing_in_the_viewport():
+    scene, fake = start()
+    for _frame in range(3):
+        capture(fake, (200, 200, 200))
+    scene.sm_take.cursor = 1
+    assert scene.frame_current == 2
+    Gui.area.type = 'VIEW_3D'
+    region = next(r for r in Gui.area.regions if r.type == 'WINDOW')
+    try:
+        with bpy.context.temp_override(window=Gui.window, area=Gui.area, region=region):
+            assert bpy.ops.stopmotion.grease_pencil() == {'FINISHED'}
+        drawing = bpy.data.objects[sketch.DRAWING_NAME]
+        space = Gui.area.spaces.active
+        assert space.region_3d.view_perspective == 'CAMERA', "looking through the camera"
+        assert drawing.mode == 'PAINT_GREASE_PENCIL', "ready to draw: %s" % drawing.mode
+        assert scene.camera.data.background_images[0].clip == integrate.find_clip()
+        yield 0.5
+        region = next(r for r in Gui.area.regions if r.type == 'WINDOW')  # laid out by now
+        strokes_before = sum(len(f.drawing.strokes) for layer in drawing.data.layers
+                             for f in layer.frames if f.drawing is not None)
+        # draw a line with the mouse across the middle of the viewport
+        cx, cy = region.x + region.width // 2, region.y + region.height // 2
+        Gui.window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=cx - 60, y=cy)
+        yield 0.1
+        Gui.window.event_simulate(type='LEFTMOUSE', value='PRESS', x=cx - 60, y=cy)
+        for step in range(1, 13):
+            Gui.window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=cx - 60 + 10 * step,
+                                      y=cy + 2 * step)
+            yield 0.02
+        Gui.window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=cx + 60, y=cy + 24)
+        yield 0.5
+        layer = drawing.data.layers[0]
+        frames = {f.frame_number: f for f in layer.frames}
+        assert 2 in frames, "the drawing is keyed on the frame of the take that is shown: %s" % (
+            sorted(frames),)
+        strokes = frames[2].drawing.strokes
+        assert len(strokes) == 1 and len(strokes[0].points) >= 2, "one stroke drawn with the mouse: %s, mode %s, region %s" % (
+            [(n, len(f.drawing.strokes)) for n, f in frames.items()], drawing.mode,
+            (region.x, region.y, region.width, region.height))
+        total = sum(len(f.drawing.strokes) for f in layer.frames if f.drawing is not None)
+        assert total == strokes_before + 1
+        xs = [p.position[0] for p in strokes[0].points]
+        assert xs[-1] - xs[0] > 0.1, "drawn left to right on the sheet in front of the lens"
+        with bpy.context.temp_override(window=Gui.window, area=Gui.area, region=region):
+            bpy.ops.object.mode_set(mode='OBJECT')
+    finally:
+        back_to_image_editor()
+        with override():
+            bpy.ops.image.view_all(fit_view=True)
+
 
 class Runner:
     queue = []

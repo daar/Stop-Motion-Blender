@@ -31,6 +31,7 @@ class Runtime:
     enum_cache = {}  # keeps python references to the dynamic enum strings
     compose = None  # function(context, rect) drawing the picture, set by view.py
     overlays = []  # functions(context, rect) drawn on top of the picture
+    redraw_viewports = None  # function() -> bool: 3D viewports show the picture too
     show_clipping = None  # function(context) -> bool, set by view.py
     connect_hooks = []  # functions(context) called after a camera was connected
 
@@ -111,7 +112,9 @@ def tag_redraw():
     wm = bpy.context.window_manager
     for window in wm.windows:
         for area in window.screen.areas:
-            if area.type == 'IMAGE_EDITOR':
+            if area.type == 'IMAGE_EDITOR' or (
+                    area.type == 'VIEW_3D' and rt.redraw_viewports is not None
+                    and rt.redraw_viewports()):
                 area.tag_redraw()
 
 
@@ -212,6 +215,7 @@ def get_shader():
         info.push_constant('FLOAT', "alpha")
         info.push_constant('INT', "toLinear")
         info.push_constant('INT', "clipping")
+        info.push_constant('INT', "useAlpha")
         info.sampler(0, 'FLOAT_2D', "image")
         info.vertex_in(0, 'VEC2', "pos")
         info.vertex_in(1, 'VEC2', "uv")
@@ -226,7 +230,8 @@ def get_shader():
             "}")
         info.fragment_source(
             "void main() {"
-            "  vec3 c = texture(image, uvInterp).rgb;"
+            "  vec4 texel = texture(image, uvInterp);"
+            "  vec3 c = texel.rgb;"
             "  if (clipping != 0) {"
             "    if (max(c.r, max(c.g, c.b)) >= 0.996) { c = vec3(1.0, 0.0, 0.0); }"
             "    else if (max(c.r, max(c.g, c.b)) <= 0.008) { c = vec3(0.0, 0.25, 1.0); }"
@@ -234,7 +239,8 @@ def get_shader():
             "  if (toLinear != 0) {"
             "    c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));"
             "  }"
-            "  fragColor = vec4(c, alpha);"
+            "  if (useAlpha == 2) { fragColor = vec4(c, texel.a) * alpha; }"  # premultiplied
+            "  else { fragColor = vec4(c, useAlpha != 0 ? alpha * texel.a : alpha); }"
             "}")
         rt.shader = gpu.shader.create_from_info(info)
     return rt.shader
@@ -248,7 +254,8 @@ def view_rect(context):
     return x0, y0, x1, y1
 
 
-def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False, clipping=False):
+def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False, clipping=False,
+                 use_alpha=False, premultiplied=False):
     """Draw a texture in `rect`. Frames are stored top row first, so they are
     drawn flipped; `to_linear` converts sRGB values to the linear colours the
     Image Editor expects."""
@@ -259,13 +266,17 @@ def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False, clipping=
         "pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
         "uv": uv,
     })
-    gpu.state.blend_set('ALPHA' if alpha < 1.0 else 'NONE')
+    if premultiplied:
+        gpu.state.blend_set('ALPHA_PREMULT')
+    else:
+        gpu.state.blend_set('ALPHA' if alpha < 1.0 or use_alpha else 'NONE')
     shader.bind()
     shader.uniform_float("ModelViewProjectionMatrix",
                          gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix())
     shader.uniform_float("alpha", alpha)
     shader.uniform_int("toLinear", 1 if to_linear else 0)
     shader.uniform_int("clipping", 1 if clipping else 0)
+    shader.uniform_int("useAlpha", 2 if premultiplied else 1 if use_alpha else 0)
     shader.uniform_sampler("image", texture)
     batch.draw(shader)
     gpu.state.blend_set('NONE')
