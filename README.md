@@ -7,12 +7,53 @@ view of the camera with onion skinning, frame capture, review and playback, all 
 Editor. The captured frames end up in the Video Sequencer, so the film can be edited, given sound
 and rendered with the tools Blender already has.
 
-![The add-on in the Image Editor: a captured frame with the three frames before it as onion skin](images/stop-motion.png)
+![The add-on in the Image Editor, with its panels in the sidebar](images/stop-motion.png)
 
 > Suggestions, issues and forks are welcome.
 
 Requires Blender 5.0 or newer (developed and tested on 5.2), Linux, `ffmpeg` and `v4l-utils`.
 See [INSTALL](INSTALL) for the setup.
+
+## In pictures
+
+The screenshots show the sample sequence that comes with the repository (`sample/bounce`); they are
+made by `tests/readme_screenshots.py`.
+
+**Onion skin.** The frames before the current one show through it, so the next pose can be judged
+against the last ones. Here the three frames before frame 14:
+
+![Onion skin](images/onion-skin.png)
+
+**Difference.** One of the blend modes: only what changed between two frames lights up. Handy for
+lining a shot up again after the set was bumped.
+
+![Difference blend mode](images/difference.png)
+
+**Guides.** Aspect ratio mask, grid, safe areas and centre cross. They are never part of the
+captured frames.
+
+![Guides](images/guides.png)
+
+**Sketch.** Draw arcs and marks for the next poses straight over the view, one sketch per frame.
+
+![Sketching over the view](images/sketch.png)
+
+**3D draft.** Block the shot out in 3D, and the draft lies over the view as a ghost: the grey ball is
+the stand-in on this frame, the line is its path with a mark for every frame, and the ring is where
+the puppet has to be now.
+
+![3D draft with steps per frame](images/draft.png)
+
+**3D Viewport and Grease Pencil.** Looking through the camera, the live view or the captured frame
+is behind the 3D scene. Stand-ins are matched to the set here, and Grease Pencil drawings are made
+on the frames of the take.
+
+![The take in the 3D Viewport, with a stand-in and a Grease Pencil stroke](images/viewport.png)
+
+**Motion tracking.** The take is a Movie Clip that grows with every captured frame, so Blender's
+tracker, stabiliser, masks and compositor work on it. Here both ends of the stick are tracked:
+
+![Tracking in the Movie Clip Editor](images/tracking.png)
 
 ## Using it
 
