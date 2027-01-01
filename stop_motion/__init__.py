@@ -3,7 +3,7 @@ bl_info = {
     "description": "Stop motion animation tools: live view, onion skinning, frame capture and review",
     "author": "Darius Blaszyk",
     "version": (0, 1, 0),
-    "blender": (4, 2, 0),
+    "blender": (5, 0, 0),
     "location": "Image Editor > Sidebar (N) > Stop Motion",
     "warning": "",
     "doc_url": "https://github.com/daar/Stop-Motion-Blender/wiki",
@@ -16,8 +16,8 @@ if "bpy" in locals():
     for module in modules:
         importlib.reload(module)
 else:
-    from . import feed, liveview
-    modules = (feed, liveview)
+    from . import feed, liveview, take
+    modules = (feed, liveview, take)
 
 import bpy
 

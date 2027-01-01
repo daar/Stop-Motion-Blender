@@ -1,0 +1,546 @@
+"""The take: the ordered list of captured frames, kept in the scene, stored
+as image files in the take directory and mirrored to the Video Sequencer."""
+
+import os
+import tempfile
+from collections import OrderedDict
+
+import bpy
+import numpy as np
+from bpy.app.handlers import persistent
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, IntProperty,
+                       PointerProperty, StringProperty)
+from bpy.types import Operator, Panel, PropertyGroup
+
+from . import liveview
+
+STRIP_NAME = "Stop Motion Take"
+DELETED_DIR = "deleted"
+EXTENSIONS = {'PNG': ".png", 'JPEG': ".jpg"}
+CACHE_BYTES = 1024 ** 3  # decoded frames kept in memory
+
+
+class Runtime:
+    arrays = OrderedDict()  # file path -> (height, width, 4) uint8, top row first
+    pending = set()
+    syncing = False
+
+
+rt = Runtime
+
+
+# ------------------------------------------------------------------------
+#    files
+# ------------------------------------------------------------------------
+
+def take_dir(scene):
+    directory = scene.sm_take.directory
+    if directory.startswith("//") and not bpy.data.is_saved:
+        # relative to a .blend that does not exist yet
+        return os.path.join(tempfile.gettempdir(), "stop_motion", directory[2:])
+    return bpy.path.abspath(directory)
+
+
+def frame_path(scene, frame):
+    return os.path.join(take_dir(scene), frame.name)
+
+
+def save_frame(array, path, file_format, quality):
+    """Write a (height, width, 4) uint8 frame to an image file."""
+    height, width = array.shape[:2]
+    pixels = array[::-1].astype(np.float32).reshape(-1)
+    pixels *= 1.0 / 255.0
+    pixels[3::4] = 1.0
+    image = bpy.data.images.new("sm_capture", width, height, alpha=False)
+    try:
+        image.pixels.foreach_set(pixels)
+        image.filepath_raw = path
+        image.file_format = file_format
+        image.save(quality=quality)
+    finally:
+        bpy.data.images.remove(image)
+
+
+def load_frame(path):
+    """Read an image file into a (height, width, 4) uint8 array."""
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        width, height = image.size
+        if width == 0 or height == 0:
+            return None
+        pixels = np.empty(width * height * 4, dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+    finally:
+        bpy.data.images.remove(image)
+    pixels *= 255.0
+    return np.clip(pixels, 0, 255).astype(np.uint8).reshape(height, width, 4)[::-1]
+
+
+def cache_put(path, array):
+    rt.arrays[path] = array
+    rt.arrays.move_to_end(path)
+    used = sum(a.nbytes for a in rt.arrays.values())
+    while used > CACHE_BYTES and len(rt.arrays) > 1:
+        _path, old = rt.arrays.popitem(last=False)
+        used -= old.nbytes
+
+
+def frame_array(scene, index):
+    """Decoded frame `index`, or None when it still has to be loaded (it is
+    then loaded shortly after, followed by a redraw)."""
+    frames = scene.sm_take.frames
+    if not 0 <= index < len(frames):
+        return None
+    path = frame_path(scene, frames[index])
+    array = rt.arrays.get(path)
+    if array is None:
+        rt.pending.add(path)
+        if not bpy.app.timers.is_registered(load_pending):
+            bpy.app.timers.register(load_pending, first_interval=0.0)
+    return array
+
+
+def load_pending():
+    while rt.pending:
+        path = rt.pending.pop()
+        if path in rt.arrays or not os.path.exists(path):
+            continue
+        try:
+            array = load_frame(path)
+        except RuntimeError:
+            array = None
+        if array is not None:
+            cache_put(path, array)
+    liveview.tag_redraw()
+    return None
+
+
+# ------------------------------------------------------------------------
+#    timeline and sequencer
+# ------------------------------------------------------------------------
+
+def total_length(take):
+    return sum(frame.hold for frame in take.frames)
+
+
+def index_to_timeline(take, index):
+    """First timeline frame on which captured frame `index` is shown."""
+    return 1 + sum(frame.hold for frame in take.frames[:index])
+
+
+def timeline_to_index(take, timeline_frame):
+    position = 1
+    for index, frame in enumerate(take.frames):
+        position += frame.hold
+        if timeline_frame < position:
+            return index
+    return len(take.frames)
+
+
+def find_strip(scene):
+    editor = scene.sequence_editor
+    return editor.strips.get(STRIP_NAME) if editor else None
+
+
+def sync_sequencer(scene, appended=False):
+    """Mirror the take to one image strip in the Video Sequencer."""
+    take = scene.sm_take
+    rt.syncing = True
+    try:
+        editor = scene.sequence_editor_create()
+        strip = find_strip(scene)
+        if strip is not None and not appended:
+            editor.strips.remove(strip)
+            strip = None
+        if take.frames:
+            if strip is None:
+                names = [f.name for f in take.frames for _hold in range(f.hold)]
+                strip = editor.strips.new_image(
+                    name=STRIP_NAME, filepath=os.path.join(take_dir(scene), names[0]),
+                    channel=take.channel, frame_start=1)
+                for name in names[1:]:
+                    strip.elements.append(name)
+            else:
+                last = take.frames[-1]
+                for _hold in range(last.hold):
+                    strip.elements.append(last.name)
+            length = len(strip.elements)
+            if not hasattr(strip, "duration"):  # before Blender 5.2
+                strip.frame_final_duration = length
+            elif strip.duration != length:
+                strip.duration = length
+        scene.frame_start = 1
+        scene.frame_end = max(1, total_length(take))
+    finally:
+        rt.syncing = False
+
+
+def sync_cursor_to_timeline(scene):
+    take = scene.sm_take
+    rt.syncing = True
+    try:
+        scene.frame_current = index_to_timeline(take, min(take.cursor, len(take.frames)))
+    finally:
+        rt.syncing = False
+
+
+def cursor_update(self, context):
+    if not rt.syncing:
+        sync_cursor_to_timeline(self.id_data)
+    liveview.tag_redraw()
+
+
+def hold_update(self, context):
+    if not rt.syncing:
+        sync_sequencer(self.id_data)
+        sync_cursor_to_timeline(self.id_data)
+
+
+@persistent
+def on_frame_change(scene, _depsgraph=None):
+    """Scrubbing the timeline moves through the captured frames."""
+    if rt.syncing or not hasattr(scene, "sm_take"):
+        return
+    take = scene.sm_take
+    if not take.frames:
+        return
+    index = timeline_to_index(take, scene.frame_current)
+    if index != take.cursor:
+        rt.syncing = True
+        try:
+            take.cursor = index
+        finally:
+            rt.syncing = False
+        liveview.tag_redraw()
+
+
+@persistent
+def on_load(_dummy):
+    rt.arrays.clear()
+    rt.pending.clear()
+
+
+# ------------------------------------------------------------------------
+#    properties
+# ------------------------------------------------------------------------
+
+class SMFrame(PropertyGroup):
+    # `name` holds the file name inside the take directory
+    hold: IntProperty(name="Hold", description="Number of timeline frames this picture is shown",
+                      default=1, min=1, max=1000, update=hold_update)
+
+
+class SMDeletedFrame(PropertyGroup):
+    index: IntProperty()
+    hold: IntProperty(default=1)
+
+
+class SMTake(PropertyGroup):
+    directory: StringProperty(
+        name="Take Directory", description="Directory the captured frames are saved in",
+        subtype='DIR_PATH', default="//stop_motion/take_01/")
+    file_format: EnumProperty(
+        name="Format", description="File format of the captured frames",
+        items=(('PNG', "PNG", "Lossless"), ('JPEG', "JPEG", "Smaller files")))
+    quality: IntProperty(name="Quality", description="JPEG quality", default=95, min=1, max=100,
+                         subtype='PERCENTAGE')
+    average: IntProperty(
+        name="Average", description="Number of video frames averaged into one captured frame, "
+        "which reduces the noise of the camera", default=1, min=1, max=60)
+    default_hold: IntProperty(
+        name="Shoot On", description="Timeline frames each new picture is held "
+        "(1 = shooting on ones, 2 = on twos)", default=1, min=1, max=24)
+    channel: IntProperty(name="Channel", description="Video Sequencer channel of the take strip",
+                         default=1, min=1, max=128)
+    frames: CollectionProperty(type=SMFrame)
+    deleted: CollectionProperty(type=SMDeletedFrame)
+    counter: IntProperty()
+    # position in the take: an index in `frames`, or len(frames) for the live view
+    cursor: IntProperty(min=0, update=cursor_update)
+
+
+def is_live(take):
+    return take.cursor >= len(take.frames)
+
+
+# ------------------------------------------------------------------------
+#    editing
+# ------------------------------------------------------------------------
+
+def grab(scene):
+    """Grab a frame from the live view. Returns (array, error)."""
+    feed = liveview.rt.feed
+    if feed is None:
+        return None, "Connect the camera first"
+    count = scene.sm_take.average
+    if count <= 1:
+        _serial, array = feed.latest()
+        return array, None if array is not None else "No image from the camera"
+    arrays = feed.wait_frames(count, timeout=5.0)
+    if not arrays:
+        return None, feed.error or "No image from the camera"
+    mean = np.zeros(arrays[0].shape, dtype=np.float32)
+    for array in arrays:
+        mean += array
+    mean /= len(arrays)
+    return (mean + 0.5).astype(np.uint8), None
+
+
+def store(scene, array):
+    """Save a grabbed frame in the take directory and return its file name."""
+    take = scene.sm_take
+    directory = take_dir(scene)
+    os.makedirs(directory, exist_ok=True)
+    while True:
+        take.counter += 1
+        name = "frame_%05d%s" % (take.counter, EXTENSIONS[take.file_format])
+        if not os.path.exists(os.path.join(directory, name)):
+            break
+    path = os.path.join(directory, name)
+    save_frame(array, path, take.file_format, take.quality)
+    cache_put(path, array)
+    return name
+
+
+def trash(scene, name):
+    """Move a frame file to the `deleted` directory of the take."""
+    directory = take_dir(scene)
+    source = os.path.join(directory, name)
+    if os.path.exists(source):
+        os.makedirs(os.path.join(directory, DELETED_DIR), exist_ok=True)
+        os.replace(source, os.path.join(directory, DELETED_DIR, name))
+    rt.arrays.pop(source, None)
+
+
+def match_render_settings(scene, array):
+    height, width = array.shape[:2]
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
+    scene.render.resolution_percentage = 100
+
+
+class SM_OT_capture(Operator):
+    """Capture a frame from the camera and add it to the end of the take"""
+    bl_idname = "stopmotion.capture"
+    bl_label = "Capture Frame"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        array, error = grab(scene)
+        if error:
+            self.report({'ERROR'}, error)
+            return {'CANCELLED'}
+        try:
+            name = store(scene, array)
+        except (OSError, RuntimeError) as exc:
+            self.report({'ERROR'}, "Could not save the frame: %s" % exc)
+            return {'CANCELLED'}
+        if not take.frames:
+            match_render_settings(scene, array)
+        rt.syncing = True
+        try:
+            frame = take.frames.add()
+            frame.name = name
+            frame.hold = take.default_hold
+        finally:
+            rt.syncing = False
+        sync_sequencer(scene, appended=True)
+        take.cursor = len(take.frames)  # back to the live view
+        return {'FINISHED'}
+
+
+class SM_OT_reshoot(Operator):
+    """Replace the shown frame with a new capture from the camera"""
+    bl_idname = "stopmotion.reshoot"
+    bl_label = "Reshoot Frame"
+
+    @classmethod
+    def poll(cls, context):
+        return not is_live(context.scene.sm_take)
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        array, error = grab(scene)
+        if error:
+            self.report({'ERROR'}, error)
+            return {'CANCELLED'}
+        frame = take.frames[take.cursor]
+        old_name = frame.name
+        try:
+            frame.name = store(scene, array)
+        except (OSError, RuntimeError) as exc:
+            self.report({'ERROR'}, "Could not save the frame: %s" % exc)
+            return {'CANCELLED'}
+        trash(scene, old_name)
+        sync_sequencer(scene)
+        liveview.tag_redraw()
+        return {'FINISHED'}
+
+
+class SM_OT_delete(Operator):
+    """Remove the shown frame from the take (the last frame when in live view). The file is moved to the 'deleted' directory of the take"""
+    bl_idname = "stopmotion.delete"
+    bl_label = "Delete Frame"
+
+    @classmethod
+    def poll(cls, context):
+        return len(context.scene.sm_take.frames) > 0
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        live = is_live(take)
+        index = len(take.frames) - 1 if live else take.cursor
+        frame = take.frames[index]
+        deleted = take.deleted.add()
+        deleted.name = frame.name
+        deleted.index = index
+        deleted.hold = frame.hold
+        trash(scene, frame.name)
+        take.frames.remove(index)
+        sync_sequencer(scene)
+        take.cursor = len(take.frames) if live else min(index, len(take.frames))
+        return {'FINISHED'}
+
+
+class SM_OT_restore(Operator):
+    """Put the most recently deleted frame back in the take"""
+    bl_idname = "stopmotion.restore"
+    bl_label = "Restore Deleted Frame"
+
+    @classmethod
+    def poll(cls, context):
+        return len(context.scene.sm_take.deleted) > 0
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        deleted = take.deleted[-1]
+        directory = take_dir(scene)
+        source = os.path.join(directory, DELETED_DIR, deleted.name)
+        if not os.path.exists(source):
+            take.deleted.remove(len(take.deleted) - 1)
+            self.report({'ERROR'}, "The deleted file no longer exists")
+            return {'CANCELLED'}
+        os.replace(source, os.path.join(directory, deleted.name))
+        index = min(deleted.index, len(take.frames))
+        rt.syncing = True
+        try:
+            frame = take.frames.add()
+            frame.name = deleted.name
+            frame.hold = deleted.hold
+            take.frames.move(len(take.frames) - 1, index)
+        finally:
+            rt.syncing = False
+        take.deleted.remove(len(take.deleted) - 1)
+        sync_sequencer(scene)
+        take.cursor = index
+        return {'FINISHED'}
+
+
+class SM_OT_scan(Operator):
+    """Rebuild the take from the image files in the take directory, in file name order"""
+    bl_idname = "stopmotion.scan"
+    bl_label = "Load Frames From Directory"
+
+    def execute(self, context):
+        scene = context.scene
+        take = scene.sm_take
+        directory = take_dir(scene)
+        if not os.path.isdir(directory):
+            self.report({'ERROR'}, "The take directory does not exist")
+            return {'CANCELLED'}
+        names = sorted(name for name in os.listdir(directory)
+                       if os.path.splitext(name)[1].lower() in (".png", ".jpg", ".jpeg"))
+        rt.syncing = True
+        try:
+            take.frames.clear()
+            take.deleted.clear()
+            for name in names:
+                take.frames.add().name = name
+        finally:
+            rt.syncing = False
+        sync_sequencer(scene)
+        take.cursor = len(take.frames)
+        self.report({'INFO'}, "Loaded %d frames" % len(names))
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------------
+#    panel
+# ------------------------------------------------------------------------
+
+class SM_PT_take(Panel):
+    bl_label = "Take"
+    bl_category = "Stop Motion"
+    bl_space_type = 'IMAGE_EDITOR'
+    bl_region_type = 'UI'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        scene = context.scene
+        take = scene.sm_take
+        count = len(take.frames)
+
+        col = layout.column()
+        col.prop(take, "directory", text="Directory")
+        row = col.row(align=True)
+        row.prop(take, "file_format")
+        if take.file_format == 'JPEG':
+            col.prop(take, "quality")
+        col.prop(scene.render, "fps", text="Frame Rate")
+        col.prop(take, "default_hold")
+        col.prop(take, "average")
+
+        row = layout.row()
+        row.scale_y = 2.0
+        row.operator("stopmotion.capture", icon='RENDER_STILL')
+
+        if is_live(take):
+            layout.label(text="Live  |  %d frames captured" % count, icon='REC')
+        else:
+            layout.label(text="Frame %d of %d" % (take.cursor + 1, count), icon='IMAGE_DATA')
+            layout.prop(take.frames[take.cursor], "hold")
+        row = layout.row(align=True)
+        row.operator("stopmotion.reshoot", text="Reshoot", icon='FILE_REFRESH')
+        row.operator("stopmotion.delete", text="Delete", icon='TRASH')
+        row.operator("stopmotion.restore", text="Restore", icon='LOOP_BACK')
+        layout.operator("stopmotion.scan", icon='FILE_FOLDER')
+
+
+classes = (
+    SMFrame,
+    SMDeletedFrame,
+    SMTake,
+    SM_OT_capture,
+    SM_OT_reshoot,
+    SM_OT_delete,
+    SM_OT_restore,
+    SM_OT_scan,
+    SM_PT_take,
+)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.sm_take = PointerProperty(type=SMTake)
+    bpy.app.handlers.frame_change_post.append(on_frame_change)
+    bpy.app.handlers.load_post.append(on_load)
+
+
+def unregister():
+    bpy.app.handlers.load_post.remove(on_load)
+    bpy.app.handlers.frame_change_post.remove(on_frame_change)
+    if bpy.app.timers.is_registered(load_pending):
+        bpy.app.timers.unregister(load_pending)
+    rt.arrays.clear()
+    rt.pending.clear()
+    del bpy.types.Scene.sm_take
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
