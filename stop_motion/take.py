@@ -31,6 +31,7 @@ class Runtime:
     pending = set()
     syncing = False
     sheet_syncing = False
+    change_hooks = []  # functions(scene) called after the take changed
     timelapse = None  # dict(next, captured) while a time-lapse runs
     timelapse_error = ""
 
@@ -195,6 +196,8 @@ def sync_sequencer(scene, appended=False):
         scene.frame_end = max(1, total_length(take))
     finally:
         rt.syncing = False
+    for hook in rt.change_hooks:
+        hook(scene)
 
 
 def sync_cursor_to_timeline(scene):

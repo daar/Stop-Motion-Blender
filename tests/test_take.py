@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 
 from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
-                    test, controls, liveview, take)
+                    test, controls, integrate, liveview, take)
 from stop_motion import feed as feed_module
 
 RED, GREEN, BLUE, WHITE = (220, 30, 20), (20, 200, 40), (10, 40, 230), (250, 250, 250)
@@ -445,6 +445,133 @@ def render_movie():
                             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                            capture_output=True).stdout
     check_color(frame[:3], GREEN, "second frame of the movie", tolerance=12)
+
+
+def sequence_listing(scene):
+    directory = integrate.sequence_dir(scene)
+    return {name: os.path.basename(os.readlink(os.path.join(directory, name)))
+            for name in sorted(os.listdir(directory))}
+
+
+@test
+def numbered_sequence_mirrors_the_take():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE):
+        capture(scene, fake, color)
+    a, b, c = names(scene)
+    assert not os.path.exists(integrate.sequence_dir(scene)), "only made once it is needed"
+    first, count, error = integrate.conform(scene)
+    assert error is None and count == 3 and first.endswith("0001.png")
+    assert sequence_listing(scene) == {"0001.png": a, "0002.png": b, "0003.png": c}
+    check_color(take.load_frame(os.path.join(integrate.sequence_dir(scene), "0002.png"))[0, 0],
+                GREEN, "the link leads to the frame")
+    # from here on it follows every change of the take by itself
+    scene.sm_take.frames[0].hold = 2
+    assert sequence_listing(scene) == {"0001.png": a, "0002.png": a, "0003.png": b, "0004.png": c}
+    scene.sm_take.cursor = 1
+    bpy.ops.stopmotion.delete()
+    assert sequence_listing(scene) == {"0001.png": a, "0002.png": a, "0003.png": c}
+    capture(scene, fake, WHITE)
+    assert list(sequence_listing(scene)) == ["0001.png", "0002.png", "0003.png", "0004.png"]
+
+
+@test
+def take_as_movie_clip_for_tracking():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN):
+        capture(scene, fake, color)
+    clip, error = integrate.get_clip(scene)
+    assert error is None and clip.name == integrate.CLIP_NAME
+    assert clip.frame_duration == 2 and tuple(clip.size) == (64, 48) and clip.frame_start == 1
+    assert scene.active_clip == clip
+    track = clip.tracking.tracks.new(name="puppet", frame=1)
+    capture(scene, fake, BLUE)
+    capture(scene, fake, BLUE)
+    assert clip.frame_duration == 4, "the clip grows with the take"
+    assert integrate.find_clip() == clip and clip.tracking.tracks.get("puppet") == track, \
+        "and keeps its tracking data"
+    assert bpy.ops.stopmotion.track() == {'FINISHED'}
+
+
+@test
+def mixed_formats_cannot_be_a_clip():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, RED)
+    scene.sm_take.file_format = 'JPEG'
+    capture(scene, fake, GREEN)
+    clip, error = integrate.get_clip(scene)
+    assert clip is None and "one format" in error
+
+
+@test
+def take_as_camera_background():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    capture(scene, fake, RED)
+    bpy.data.objects.remove(scene.camera)
+    assert scene.camera is None
+    assert bpy.ops.stopmotion.camera_background() == {'FINISHED'}
+    data = scene.camera.data
+    assert data.show_background_images and len(data.background_images) == 1
+    background = data.background_images[0]
+    assert background.source == 'MOVIE_CLIP' and background.clip == integrate.find_clip()
+    bpy.ops.stopmotion.camera_background()
+    assert len(data.background_images) == 1, "pressing again does not add a second one"
+
+
+def green_screen_frame():
+    frame = solid((0, 255, 0))
+    frame[16:32, 16:48, :3] = (230, 40, 30)  # the puppet
+    return frame
+
+
+def movie_pixel(movie, x, y, width=64, height=48):
+    import subprocess
+    data = subprocess.run(["ffmpeg", "-v", "error", "-i", movie, "-frames:v", "1", "-f", "rawvideo",
+                           "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+    offset = (y * width + x) * 3
+    return tuple(data[offset:offset + 3])
+
+
+@test
+def keying_through_the_compositor():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for _frame in range(2):
+        fake.show(green_screen_frame())
+        bpy.ops.stopmotion.capture()
+    scene.sm_integrate.background_color = (0.0, 0.0, 1.0)
+    assert bpy.ops.stopmotion.compositor(setup='KEYING') == {'FINISHED'}
+    group = scene.compositing_node_group
+    assert group.name == integrate.GROUP_NAME and scene.render.use_compositing
+    kinds = sorted(node.bl_idname for node in group.nodes)
+    assert kinds == ["CompositorNodeAlphaOver", "CompositorNodeKeying", "CompositorNodeMovieClip",
+                     "CompositorNodeRGB", "CompositorNodeViewer", "NodeGroupOutput"], kinds
+    assert next(n for n in group.nodes if n.bl_idname == "CompositorNodeMovieClip").clip \
+        == integrate.find_clip()
+    assert scene.sm_export.through_compositor
+    if not shutil.which("ffmpeg"):
+        return
+    movie = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "keyed.mp4")
+    scene.sm_export.movie_path = movie
+    scene.sm_export.quality = 'LOSSLESS'
+    assert bpy.ops.stopmotion.render_movie() == {'FINISHED'}
+    check_color(movie_pixel(movie, 32, 24), (230, 40, 30), "the puppet stays", tolerance=25)
+    screen = movie_pixel(movie, 4, 4)
+    assert screen[1] < 60 and screen[2] > 180, "the green screen became the blue background: %s" % (screen,)
+    # pressing another setup rebuilds the same node tree
+    bpy.ops.stopmotion.compositor(setup='PLATE')
+    assert scene.compositing_node_group == group and len(group.nodes) == 3
+    bpy.ops.stopmotion.compositor(setup='STABILIZE')
+    assert any(node.bl_idname == "CompositorNodeStabilize" for node in group.nodes)
+    # and without the compositor the movie is the plain take again
+    scene.sm_export.through_compositor = False
+    bpy.ops.stopmotion.render_movie()
+    check_color(movie_pixel(movie, 4, 4), (0, 255, 0), "plain take", tolerance=25)
 
 
 V4L2_OUTPUT = """

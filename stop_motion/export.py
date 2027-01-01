@@ -5,7 +5,7 @@ import os
 import shutil
 
 import bpy
-from bpy.props import EnumProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 
 from . import take as take_module
@@ -20,6 +20,10 @@ class SMExport(PropertyGroup):
         items=(('MEDIUM', "Medium", ""), ('HIGH', "High", ""),
                ('PERC_LOSSLESS', "Perceptually Lossless", ""), ('LOSSLESS', "Lossless", "")),
         default='HIGH')
+    through_compositor: BoolProperty(
+        name="Through Compositor", description="Render the movie through the compositor of the "
+        "scene (keying, stabilising, your own nodes) and not straight from the Video Sequencer. "
+        "Sound strips are not included then")
     sequence_directory: StringProperty(
         name="Directory", description="Directory the image sequence is written to",
         subtype='DIR_PATH', default="//stop_motion/take_01_sequence/")
@@ -40,7 +44,10 @@ def setup_movie_render(scene, path):
     render.ffmpeg.constant_rate_factor = scene.sm_export.quality
     if scene.sequence_editor and any(s.type == 'SOUND' for s in scene.sequence_editor.strips_all):
         render.ffmpeg.audio_codec = 'AAC'
-    render.use_sequencer = True
+    composite = scene.sm_export.through_compositor and scene.compositing_node_group is not None
+    render.use_sequencer = not composite
+    if composite:
+        render.use_compositing = True
     render.use_file_extension = False
     render.filepath = path
     scene.frame_start = 1
@@ -135,6 +142,7 @@ class SM_PT_export(Panel):
         col = layout.column()
         col.prop(export, "movie_path")
         col.prop(export, "quality")
+        col.prop(export, "through_compositor")
         col.operator("stopmotion.render_movie", icon='RENDER_ANIMATION')
         col = layout.column()
         col.prop(export, "sequence_directory")
