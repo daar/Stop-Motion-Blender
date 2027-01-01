@@ -480,6 +480,14 @@ class SM_OT_play(ViewOperator, Operator):
         if view.end_on_live and liveview.is_connected():
             end += 1
         start = take_module.index_to_timeline(take, first)
+        # have the frames in memory before the clock starts
+        manager = context.window_manager
+        manager.progress_begin(0, 100)
+        try:
+            take_module.preload(scene, first, count - 1,
+                                lambda done, total: manager.progress_update(100 * done // total))
+        finally:
+            manager.progress_end()
         if not (view.play_sound and has_sound(scene)
                 and start_sound_playback(context, first, start, end)):
             rt.playing = {"start": start, "end": end, "began": time.perf_counter()}
@@ -702,6 +710,7 @@ def register():
     bpy.types.Scene.sm_view = PointerProperty(type=SMView)
     liveview.rt.compose = compose
     liveview.rt.show_clipping = lambda context: context.scene.sm_view.show_clipping
+    take_module.rt.prefetch_paused = lambda: rt.playing is not None or rt.auto_toggle
     liveview.rt.overlays.append(draw_hud)
     register_keymap()
 
@@ -711,6 +720,7 @@ def unregister():
     stop_playback()
     liveview.rt.compose = None
     liveview.rt.show_clipping = None
+    take_module.rt.prefetch_paused = None
     rt.reference_files = None
     liveview.rt.overlays.remove(draw_hud)
     rt.textures.clear()

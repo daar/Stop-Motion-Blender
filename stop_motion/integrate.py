@@ -132,6 +132,13 @@ class SM_OT_track(TakeOperator, Operator):
             self.report({'INFO'}, "Switch the editor type back to Image Editor for the live view")
         for area in areas:
             area.spaces.active.clip = clip
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region is not None and context.window is not None:
+                try:  # show the whole picture, in its proportions
+                    with context.temp_override(window=context.window, area=area, region=region):
+                        bpy.ops.clip.view_all(fit_view=True)
+                except RuntimeError:
+                    pass
         return {'FINISHED'}
 
 

@@ -656,6 +656,47 @@ def one_second_clip_from_25_images():
     assert abs(float(probe["format"]["duration"]) - 1.0) < 0.05, probe["format"]
 
 
+@test
+def frames_are_decoded_ahead_of_time():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    for color in (RED, GREEN, BLUE, WHITE, RED, GREEN):
+        capture(scene, fake, color)
+    tk = scene.sm_take
+    path = lambda index: take.frame_path(scene, tk.frames[index])
+    take.rt.arrays.clear()
+    take.rt.pending.clear()
+    tk.cursor = 2
+    # idle: the frame under the cursor first, then outwards, ahead before behind
+    order = []
+    for _tick in range(6):
+        order.append(take.next_to_prefetch(scene))
+        take.load_pending()
+    assert order == [path(i) for i in (2, 1, 3, 0, 4, 5)], [os.path.basename(p) for p in order]
+    assert take.next_to_prefetch(scene) is None, "everything is in memory"
+    # not while something plays
+    take.rt.arrays.clear()
+    take.rt.prefetch_paused = lambda: True
+    take.load_pending()
+    assert not take.rt.arrays
+    take.rt.prefetch_paused = None
+    # before playback the range is decoded in one go
+    steps = []
+    assert take.preload(scene, 3, 5, lambda done, total: steps.append((done, total))) == 3
+    assert sorted(take.rt.arrays) == sorted(path(i) for i in (3, 4, 5)) and steps[-1] == (3, 3)
+    assert take.preload(scene, 3, 5) == 0
+    # never more than fits in memory
+    limit, take.CACHE_BYTES = take.CACHE_BYTES, 2 * take.rt.arrays[path(3)].nbytes
+    try:
+        take.rt.arrays.clear()
+        take.rt.arrays[path(0)] = take.load_frame(path(0))
+        assert take.preload(scene, 1, 5) == 2, "as much of the range as fits"
+        assert sorted(take.rt.arrays) == sorted(path(i) for i in (1, 2))
+        assert take.next_to_prefetch(scene) is None, "memory is full"
+    finally:
+        take.CACHE_BYTES = limit
+
+
 def dslr_picture(color, name="dslr.jpg", width=96, height=64, file_format='JPEG'):
     """A file as a DSLR would deliver it."""
     import tempfile

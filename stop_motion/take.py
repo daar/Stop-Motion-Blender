@@ -35,6 +35,7 @@ class Runtime:
     change_hooks = []  # functions(scene) called after the take changed
     acquire_hook = None  # function(scene) -> (array, extra, error), set by hires.py
     attach_hook = None  # function(scene, frame name, extra) -> high-res file name
+    prefetch_paused = None  # function() -> bool, set by view.py: true during playback
     timelapse = None  # dict(next, captured) while a time-lapse runs
     timelapse_error = ""
 
@@ -122,7 +123,16 @@ def load_pending():
     """Timer that decodes the frames the view asked for. Decoding creates
     image datablocks, which is not allowed while drawing, hence the timer."""
     if not rt.pending:
-        return LOAD_INTERVAL
+        # nothing asked for: decode a frame near the cursor ahead of time, so
+        # stepping and playback do not have to wait for it
+        paused = rt.prefetch_paused is not None and rt.prefetch_paused()
+        path = None if paused else next_to_prefetch(bpy.context.scene)
+        if path is None:
+            return LOAD_INTERVAL
+        rt.pending.add(path)
+        prefetched = True
+    else:
+        prefetched = False
     while rt.pending:
         path = rt.pending.pop()
         if path in rt.arrays or not os.path.exists(path):
@@ -133,8 +143,65 @@ def load_pending():
             array = None
         if array is not None:
             cache_put(path, array)
-    liveview.tag_redraw()
+    if not prefetched:
+        liveview.tag_redraw()
     return LOAD_INTERVAL
+
+
+PREFETCH_SCAN = 400
+
+
+def preload(scene, first, last, progress=None):
+    """Decode frames first..last now, as far as memory allows, so that
+    playback does not have to wait for any of them. Returns the number of
+    frames that were decoded."""
+    take = scene.sm_take
+    directory = take_dir(scene)
+    paths = [os.path.join(directory, take.frames[index].name) for index in range(first, last + 1)]
+    missing = [path for path in paths if path not in rt.arrays]
+    for path in paths:  # the ones in memory stay there
+        if path in rt.arrays:
+            rt.arrays.move_to_end(path)
+    done = 0
+    for path in missing:
+        size = next(reversed(rt.arrays.values())).nbytes if rt.arrays else 0
+        if (len(paths) - len(missing) + done + 1) * size > CACHE_BYTES:
+            break  # the range does not fit: the rest is decoded while playing
+        try:
+            array = load_frame(path) if os.path.exists(path) else None
+        except RuntimeError:
+            array = None
+        if array is not None:
+            cache_put(path, array)
+        done += 1
+        if progress is not None:
+            progress(done, len(missing))
+    return done
+
+
+def next_to_prefetch(scene):
+    """Path of the undecoded frame closest to the cursor, looking ahead
+    first, or None when the frames around the cursor are all in memory or
+    memory is used up."""
+    take = getattr(scene, "sm_take", None)
+    if take is None or not take.frames:
+        return None
+    count = len(take.frames)
+    used = sum(array.nbytes for array in rt.arrays.values())
+    size = next(reversed(rt.arrays.values())).nbytes if rt.arrays else 0
+    if used + size > CACHE_BYTES:
+        return None
+    # only as far from the cursor as fits in memory, or the near frames get pushed out
+    reach = min(PREFETCH_SCAN, count, (CACHE_BYTES // size) // 2 if size else PREFETCH_SCAN)
+    directory = take_dir(scene)
+    cursor = min(take.cursor, count - 1)
+    for offset in range(reach):
+        for index in (cursor + offset, cursor - offset - 1):
+            if 0 <= index < count:
+                path = os.path.join(directory, take.frames[index].name)
+                if path not in rt.arrays:
+                    return path if os.path.exists(path) else None
+    return None
 
 
 # ------------------------------------------------------------------------
