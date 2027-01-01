@@ -73,6 +73,9 @@ class SMView(PropertyGroup):
         name="Offset", description="Shift, as a fraction of the picture", size=2,
         default=(0.0, 0.0), soft_min=-1.0, soft_max=1.0,
         update=lambda self, context: liveview.tag_redraw())
+    play_sound: BoolProperty(
+        name="Sound", description="Play the sound strips of the Video Sequencer along with the "
+        "frames, for checking lip sync and timing", default=True)
     short_play: IntProperty(
         name="Short Play", description="Number of frames played back by short play",
         default=12, min=1, max=1000)
@@ -290,10 +293,65 @@ def draw_hud(context, rect):
 #    playback
 # ------------------------------------------------------------------------
 
+def has_sound(scene):
+    editor = scene.sequence_editor
+    return editor is not None and any(
+        strip.type == 'SOUND' and not strip.mute for strip in editor.strips_all)
+
+
+def start_sound_playback(context, first, start, end):
+    """Play through Blender's own timeline playback, which plays the sound
+    strips in sync. The frames follow because the take follows the timeline.
+    Returns False when that is not possible (no window)."""
+    window = context.window
+    if window is None:
+        return False
+    scene = context.scene
+    saved = (scene.use_preview_range, scene.frame_preview_start, scene.frame_preview_end,
+             scene.sync_mode)
+    try:
+        with context.temp_override(window=window):
+            if window.screen.is_animation_playing:
+                bpy.ops.screen.animation_cancel(restore_frame=False)
+            scene.use_preview_range = True
+            scene.frame_preview_start = start
+            scene.frame_preview_end = end
+            scene.sync_mode = 'AUDIO_SYNC'
+            scene.sm_take.cursor = first
+            scene.frame_current = start
+            bpy.ops.screen.animation_play()
+    except RuntimeError:
+        (scene.use_preview_range, scene.frame_preview_start, scene.frame_preview_end,
+         scene.sync_mode) = saved
+        return False
+    rt.playing = {"sound": True, "start": start, "end": end, "window": window, "scene": scene,
+                  "saved": saved, "last": start, "end_time": None}
+    return True
+
+
+def end_sound_playback(play):
+    scene = play["scene"]
+    try:
+        window = play["window"]
+        if window.screen.is_animation_playing:
+            with bpy.context.temp_override(window=window):
+                bpy.ops.screen.animation_cancel(restore_frame=False)
+    except (RuntimeError, ReferenceError):
+        pass
+    try:
+        (scene.use_preview_range, scene.frame_preview_start, scene.frame_preview_end,
+         scene.sync_mode) = play["saved"]
+    except ReferenceError:
+        pass
+
+
 def stop_playback(scene=None, to_live=False):
     was_active = rt.playing is not None or rt.auto_toggle
+    play = rt.playing
     rt.playing = None
     rt.auto_toggle = False
+    if play is not None and play.get("sound"):
+        end_sound_playback(play)
     if bpy.app.timers.is_registered(view_tick):
         bpy.app.timers.unregister(view_tick)
     if scene is not None and to_live:
@@ -313,6 +371,26 @@ def view_tick():
     view = scene.sm_view
     count = len(take.frames)
     now = time.perf_counter()
+
+    if rt.playing is not None and rt.playing.get("sound"):
+        # Blender plays; this only watches for the end
+        play = rt.playing
+        fps = scene.render.fps / scene.render.fps_base
+        frame = scene.frame_current
+        finished = not play["window"].screen.is_animation_playing  # stopped by hand
+        if not view.loop:
+            if frame < play["last"]:  # wrapped around
+                finished = True
+            elif frame >= play["end"]:
+                if play["end_time"] is None:
+                    play["end_time"] = now
+                elif now - play["end_time"] >= 0.8 / fps:
+                    finished = True
+        play["last"] = frame
+        if finished:
+            stop_playback(scene, to_live=liveview.is_connected())
+            return None
+        return 1.0 / 120.0
 
     if rt.playing is not None:
         play = rt.playing
@@ -401,10 +479,46 @@ class SM_OT_play(ViewOperator, Operator):
         end = take_module.total_length(take)
         if view.end_on_live and liveview.is_connected():
             end += 1
-        rt.playing = {"start": take_module.index_to_timeline(take, first), "end": end,
-                      "began": time.perf_counter()}
-        take.cursor = first
+        start = take_module.index_to_timeline(take, first)
+        if not (view.play_sound and has_sound(scene)
+                and start_sound_playback(context, first, start, end)):
+            rt.playing = {"start": start, "end": end, "began": time.perf_counter()}
+            take.cursor = first
         start_timer()
+        return {'FINISHED'}
+
+
+class SM_OT_add_sound(Operator):
+    """Add a sound file (dialogue, music) to the Video Sequencer, starting at the first frame. It plays along with the frames and ends up in the rendered movie"""
+    bl_idname = "stopmotion.add_sound"
+    bl_label = "Add Sound"
+
+    filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    filter_sound: BoolProperty(default=True, options={'HIDDEN'})
+    filter_folder: BoolProperty(default=True, options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        path = bpy.path.abspath(self.filepath)
+        if not os.path.isfile(path):
+            self.report({'ERROR'}, "Pick a sound file")
+            return {'CANCELLED'}
+        editor = scene.sequence_editor_create()
+        used = {strip.channel for strip in editor.strips}
+        channel = scene.sm_take.channel + 1
+        while channel in used:
+            channel += 1
+        try:
+            strip = editor.strips.new_sound(name=os.path.basename(path), filepath=path,
+                                            channel=channel, frame_start=1)
+        except RuntimeError as error:
+            self.report({'ERROR'}, "Could not read the sound: %s" % error)
+            return {'CANCELLED'}
+        strip.show_waveform = True
         return {'FINISHED'}
 
 
@@ -526,6 +640,9 @@ class SM_PT_animation(Panel):
         sub.prop(view, "reference_scale")
         sub.prop(view, "reference_offset")
         col = layout.column(heading="Playback")
+        row = col.row(align=True)
+        row.prop(view, "play_sound")
+        row.operator("stopmotion.add_sound", text="", icon='FILE_SOUND')
         col.prop(view, "short_play")
         col.prop(view, "loop")
         col.prop(view, "end_on_live")
@@ -571,6 +688,7 @@ classes = (
     SM_OT_step,
     SM_OT_goto,
     SM_OT_play,
+    SM_OT_add_sound,
     SM_OT_toggle,
     SM_OT_auto_toggle,
     SM_OT_onion_adjust,

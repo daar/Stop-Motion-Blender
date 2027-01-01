@@ -773,6 +773,71 @@ def sketches_belong_to_their_frame():
     assert 3 not in numbers and 2 in numbers, numbers
 
 
+def sound_file(seconds=1.0):
+    import subprocess
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), "beep.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=%s" % seconds, path], check=True)
+    return path
+
+
+@test
+def playback_with_sound():
+    import shutil
+    import time
+    if not shutil.which("ffmpeg"):
+        return
+    scene, fake = start()
+    for color in (RED, GREEN, BLUE, RED, GREEN):
+        capture(fake, color)
+    fake.show(solid((255, 255, 255)))
+    scene.render.fps = 10
+    tk = scene.sm_take
+    with override():
+        assert bpy.ops.stopmotion.add_sound(filepath=sound_file()) == {'FINISHED'}
+    sounds = [s for s in scene.sequence_editor.strips if s.type == 'SOUND']
+    assert len(sounds) == 1 and sounds[0].channel != tk.channel
+    assert int(sounds[0].frame_final_start) == 1 if hasattr(sounds[0], "frame_final_start") else True
+    assert view.has_sound(scene)
+    before = (scene.use_preview_range, scene.sync_mode)
+
+    began = time.monotonic()
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    assert view.rt.playing is not None and view.rt.playing.get("sound"), "Blender plays, with sound"
+    assert Gui.window.screen.is_animation_playing and scene.sync_mode == 'AUDIO_SYNC'
+    assert (scene.frame_preview_start, scene.frame_preview_end) == (1, 6)
+    seen = []
+    while view.rt.playing is not None and time.monotonic() - began < 4.0:
+        seen.append(tk.cursor)
+        yield 0.02
+    elapsed = time.monotonic() - began
+    order = [c for i, c in enumerate(seen) if i == 0 or seen[i - 1] != c]
+    assert order == [0, 1, 2, 3, 4, 5], "every frame in turn, ending on live: %s" % order
+    assert 0.45 <= elapsed <= 1.2, "6 frames at 10 fps take 0.6 s, took %.2f" % elapsed
+    assert not Gui.window.screen.is_animation_playing and take.is_live(tk)
+    assert (scene.use_preview_range, scene.sync_mode) == before, "timeline settings are put back"
+
+    # stopping half way
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    yield 0.25
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    assert view.rt.playing is None and not Gui.window.screen.is_animation_playing
+    assert (scene.use_preview_range, scene.sync_mode) == before
+
+    # sound off: the silent playback of the view is used
+    scene.sm_view.play_sound = False
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+    assert view.rt.playing is not None and not view.rt.playing.get("sound")
+    assert not Gui.window.screen.is_animation_playing
+    with override():
+        bpy.ops.stopmotion.play(mode='ALL')
+
+
 WHITE = (255, 255, 255)
 
 

@@ -41,9 +41,11 @@ Open an **Image Editor**, press **N** for the sidebar and pick the **Stop Motion
 | Exposure | Clipping view: blown-out highlights red, crushed shadows blue |
 | Reference | An image or image sequence over the view, with opacity, scale and offset (rotoscoping, lining up with an earlier shot) |
 | Sketch | Draw, line and erase straight over the live view, one sketch per frame, stored as Blender annotations |
+| High-res camera | A DSLR next to the live view: a capture command (gphoto2 by default) per frame, or a watched directory; the high-res files can be exported as image sequence |
 | Export | H.264 movie with the sound of the Video Sequencer, or a numbered image sequence |
 
-Sound for lip sync can be added as a sound strip in the Video Sequencer.
+Sound (dialogue for lip sync, music) is added with the speaker button in the Animation panel or as
+a sound strip in the Video Sequencer; it plays along with the frames and is part of the movie.
 
 ### Working with the rest of Blender
 
@@ -85,10 +87,10 @@ The keys can be changed in the Blender preferences under Keymap (search for "sto
 ## Not there yet
 
 Compared to a dedicated program such as Dragonframe, these are still missing: DSLR and mirrorless
-cameras over USB (only webcams and capture cards that show up as a video device work), macOS and
+cameras as live view (they can take the high-res picture, the live view needs a webcam or a
+capture card), macOS and
 Windows, lighting (DMX) and motion control, stereoscopic shooting, dialogue
-track reading, video files as reference layer and multiple exposures per frame. Playback in the
-view is silent; sound plays in the Video Sequencer and in the rendered movie.
+track reading, video files as reference layer and multiple exposures per frame.
 
 ## Development
 
@@ -105,6 +107,7 @@ The add-on lives in `stop_motion/`:
 | `export.py` | Movie and image sequence export |
 | `integrate.py` | Movie Clip, camera background and compositor setups |
 | `sketch.py` | Sketching over the view and the Grease Pencil setup |
+| `hires.py` | High-res captures from a second camera |
 
 Run the tests with
 
