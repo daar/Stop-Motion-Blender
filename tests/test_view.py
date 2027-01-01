@@ -444,6 +444,71 @@ def screenshot_shows_the_same_colours():
     check_color(array[array.shape[0] - 1 - y, x], mix(RED, BLUE, 0.5), "screenshot", tolerance=6)
 
 
+def import_colors(scene, colors):
+    import tempfile
+    source = tempfile.mkdtemp(prefix="sm_test_take_")
+    for index, color in enumerate(colors):
+        take.save_frame(solid(color), os.path.join(source, "old_%03d.png" % index), 'PNG', 95)
+    with override():
+        assert bpy.ops.stopmotion.import_images(directory=source) == {'FINISHED'}
+
+
+@test
+def imported_images_show_without_a_camera():
+    scene = fresh_scene(reload=False)
+    scene.sm_view.show_hud = False
+    Gui.area.spaces.active.image = None
+    import_colors(scene, (RED, GREEN, BLUE))
+    with override():
+        bpy.ops.image.view_all(fit_view=True)
+    assert Gui.area.spaces.active.image.name == liveview.IMAGE_NAME, "the view is opened"
+    check_color(look()[0], BLUE, "last imported frame")
+    yield 0.2  # the other frames are decoded on demand
+    with override():
+        bpy.ops.stopmotion.step(direction=-1)
+    look()
+    yield 0.2
+    check_color(look()[0], GREEN, "stepping through imported frames")
+
+
+@test
+def onion_skin_on_imported_frames():
+    scene = fresh_scene(reload=False)
+    scene.sm_view.show_hud = False
+    import_colors(scene, (RED, GREEN, BLUE))
+    v = scene.sm_view
+    v.onion_opacity = 0.5
+    check_color(look()[0], BLUE, "off by default: the plain frame")
+    v.onion_on_frames = True
+    look()
+    yield 0.2
+    check_color(look()[0], mix(BLUE, GREEN, 0.5), "previous frame through the shown frame")
+    v.onion_frames = 2
+    look()
+    yield 0.2
+    check_color(look()[0], mix(mix(BLUE, RED, 0.25), GREEN, 0.5), "two frames back")
+    scene.sm_take.cursor = 1
+    check_color(look()[0], mix(GREEN, RED, 0.5), "one step back: only one frame before it")
+    scene.sm_take.cursor = 0
+    check_color(look()[0], RED, "first frame has nothing before it")
+    v.blend_mode = 'DIFFERENCE'
+    scene.sm_take.cursor = 2
+    expected = tuple(abs(a - b) for a, b in zip(BLUE, GREEN))
+    check_color(look()[0], expected, "difference between two imported frames")
+
+
+@test
+def live_view_over_imported_frames():
+    scene, fake = start()
+    import_colors(scene, (GREEN, BLUE))
+    assert take.is_live(scene.sm_take)
+    fake.show(solid(RED))
+    scene.sm_view.onion_opacity = 0.5
+    check_color(look()[0], mix(RED, BLUE, 0.5), "imported frame through the live view")
+    capture(fake, RED)
+    assert len(scene.sm_take.frames) == 3
+
+
 WHITE = (255, 255, 255)
 
 

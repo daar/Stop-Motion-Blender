@@ -36,6 +36,10 @@ class SMView(PropertyGroup):
     onion_frames: IntProperty(
         name="Onion Frames", description="Number of previous frames shown through the live view",
         default=1, min=1, max=5, update=lambda self, context: liveview.tag_redraw())
+    onion_on_frames: BoolProperty(
+        name="On Captured Frames", description="Also show the previous frames through a "
+        "captured frame while stepping through the take, not only through the live view",
+        update=lambda self, context: liveview.tag_redraw())
     blend_mode: EnumProperty(
         name="Mode", description="How the live view is combined with the previous frame",
         items=(('MIX', "Onion Skin", "Previous frames are blended over the live view"),
@@ -135,31 +139,32 @@ def compose(context, rect):
     view = scene.sm_view
     count = len(take.frames)
 
-    if not take_module.is_live(take):
-        texture = frame_texture(scene, take.cursor)
-        if texture is None:
-            return False
-        liveview.draw_texture(texture, rect)
-        return True
-
-    live = liveview.live_texture()
-    if live is None:
+    # the picture itself: the live view or a captured frame
+    if take_module.is_live(take):
+        base, base_index = liveview.live_texture(), count
+        onion = rt.playing is None
+    else:
+        base, base_index = frame_texture(scene, take.cursor), take.cursor
+        onion = view.onion_on_frames and rt.playing is None and not rt.auto_toggle
+    if base is None:
         return False
-    if count == 0 or rt.playing is not None:
-        liveview.draw_texture(live, rect)
+
+    # and the frames before it shown through it
+    if not onion or base_index == 0:
+        liveview.draw_texture(base, rect)
     elif view.blend_mode == 'MIX':
-        liveview.draw_texture(live, rect)
+        liveview.draw_texture(base, rect)
         if view.onion_opacity > 0.0:
-            for back in range(min(view.onion_frames, count), 0, -1):
-                texture = frame_texture(scene, count - back)
+            for back in range(min(view.onion_frames, base_index), 0, -1):
+                texture = frame_texture(scene, base_index - back)
                 if texture is not None:
                     liveview.draw_texture(texture, rect, view.onion_opacity / back)
     else:
-        previous = frame_texture(scene, count - 1)
+        previous = frame_texture(scene, base_index - 1)
         if previous is None:
-            liveview.draw_texture(live, rect)
+            liveview.draw_texture(base, rect)
         else:
-            draw_blend(live, previous, rect, view.blend_mode, view.onion_opacity)
+            draw_blend(base, previous, rect, view.blend_mode, view.onion_opacity)
     return True
 
 
@@ -429,6 +434,7 @@ class SM_PT_animation(Panel):
         sub = col.column()
         sub.active = view.blend_mode == 'MIX'
         sub.prop(view, "onion_frames")
+        col.prop(view, "onion_on_frames")
         col = layout.column(heading="Playback")
         col.prop(view, "short_play")
         col.prop(view, "loop")
