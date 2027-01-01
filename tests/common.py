@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import stop_motion  # noqa: E402
-from stop_motion import controls, export, guides, integrate, sketch, liveview, take, view  # noqa: E402,F401
+from stop_motion import controls, export, guides, hires, integrate, sketch, liveview, take, view  # noqa: E402,F401
 
 WIDTH, HEIGHT = 64, 48
 
@@ -72,13 +72,15 @@ def fresh_scene(reload=True):
     the scene by hand (reload=False)."""
     liveview.disconnect()
     view.stop_playback()
+    hires.stop_watch()
     if reload:
         bpy.ops.wm.read_homefile(use_empty=False, use_factory_startup=True)
     scene = bpy.context.scene
     if not reload:
         take.rt.syncing = True
         try:
-            for group in (scene.sm_take, scene.sm_view, scene.sm_camera, scene.sm_guides):
+            for group in (scene.sm_take, scene.sm_view, scene.sm_camera, scene.sm_guides,
+                          scene.sm_hires, scene.sm_export, scene.sm_integrate):
                 for prop in group.bl_rna.properties:
                     if prop.type == 'COLLECTION':
                         getattr(group, prop.identifier).clear()

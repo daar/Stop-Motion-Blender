@@ -24,6 +24,10 @@ class SMExport(PropertyGroup):
         name="Through Compositor", description="Render the movie through the compositor of the "
         "scene (keying, stabilising, your own nodes) and not straight from the Video Sequencer. "
         "Sound strips are not included then")
+    sequence_source: EnumProperty(
+        name="Pictures", description="Which pictures the image sequence is made of",
+        items=(('FRAMES', "Live View Frames", "The frames as shown in the view"),
+               ('HIRES', "High-Res", "The high resolution pictures of the second camera")))
     sequence_directory: StringProperty(
         name="Directory", description="Directory the image sequence is written to",
         subtype='DIR_PATH', default="//stop_motion/take_01_sequence/")
@@ -106,7 +110,17 @@ class SM_OT_export_sequence(Operator):
         if os.path.realpath(target) == os.path.realpath(source):
             self.report({'ERROR'}, "Pick another directory than the take directory")
             return {'CANCELLED'}
-        extensions = {os.path.splitext(frame.name)[1].lower() for frame in take.frames}
+        hires = export.sequence_source == 'HIRES'
+        if hires:
+            source = os.path.join(source, take_module.HIRES_DIR)
+            missing = sum(1 for frame in take.frames if not frame.hires
+                          or not os.path.exists(os.path.join(source, frame.hires)))
+            if missing:
+                self.report({'ERROR'}, "%d of %d frames have no high-res picture"
+                            % (missing, len(take.frames)))
+                return {'CANCELLED'}
+        files = [frame.hires if hires else frame.name for frame in take.frames]
+        extensions = {os.path.splitext(name)[1].lower() for name in files}
         if len(extensions) > 1:
             self.report({'ERROR'}, "The take mixes %s files; an image sequence needs one format"
                         % " and ".join(sorted(extensions)))
@@ -114,10 +128,10 @@ class SM_OT_export_sequence(Operator):
         try:
             os.makedirs(target, exist_ok=True)
             number = export.sequence_start
-            for frame in take.frames:
-                extension = os.path.splitext(frame.name)[1].lower()
+            for frame, name in zip(take.frames, files):
+                extension = os.path.splitext(name)[1].lower()
                 for _hold in range(frame.hold):
-                    shutil.copyfile(os.path.join(source, frame.name), os.path.join(
+                    shutil.copyfile(os.path.join(source, name), os.path.join(
                         target, "%s%04d%s" % (export.sequence_prefix, number, extension)))
                     number += 1
         except OSError as error:
@@ -145,6 +159,7 @@ class SM_PT_export(Panel):
         col.prop(export, "through_compositor")
         col.operator("stopmotion.render_movie", icon='RENDER_ANIMATION')
         col = layout.column()
+        col.prop(export, "sequence_source")
         col.prop(export, "sequence_directory")
         col.prop(export, "sequence_prefix")
         col.prop(export, "sequence_start")

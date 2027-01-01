@@ -11,7 +11,7 @@ import numpy as np
 
 import numpy as np  # noqa: F811
 from common import (FakeFeed, check_color, connect_fake, fresh_scene, halves, run_sync, solid,
-                    test, controls, integrate, liveview, sketch, take)
+                    test, controls, hires, integrate, liveview, sketch, take)
 from stop_motion import feed as feed_module
 
 RED, GREEN, BLUE, WHITE = (220, 30, 20), (20, 200, 40), (10, 40, 230), (250, 250, 250)
@@ -654,6 +654,194 @@ def one_second_clip_from_25_images():
     assert int(stream["nb_read_frames"]) == 25 and stream["r_frame_rate"] == "25/1", stream
     assert (stream["width"], stream["height"]) == (320, 180), stream
     assert abs(float(probe["format"]["duration"]) - 1.0) < 0.05, probe["format"]
+
+
+def dslr_picture(color, name="dslr.jpg", width=96, height=64, file_format='JPEG'):
+    """A file as a DSLR would deliver it."""
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(prefix="sm_test_take_"), name)
+    take.save_frame(solid(color, width, height), path, file_format, 95)
+    return path
+
+
+def hires_path(scene, index):
+    return os.path.join(hires.hires_dir(scene), scene.sm_take.frames[index].hires)
+
+
+@test
+def capture_command_adds_a_high_res_picture():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    picture = dslr_picture(BLUE)
+    scene.sm_hires.mode = 'COMMAND'
+    scene.sm_hires.command = "cp %s {file}.jpg" % picture  # stands in for gphoto2
+    capture(scene, fake, RED)
+    capture(scene, fake, GREEN)
+    tk = scene.sm_take
+    assert [os.path.splitext(f.hires)[0] for f in tk.frames] == \
+        [os.path.splitext(f.name)[0] for f in tk.frames], "named after the frame"
+    assert all(f.hires.endswith(".jpg") for f in tk.frames)
+    assert [disk_color(scene, i) for i in range(2)] == [RED, GREEN], "working frames: the live view"
+    check_color(take.load_frame(hires_path(scene, 0))[0, 0], BLUE, "high-res: the DSLR", tolerance=6)
+    assert take.load_frame(hires_path(scene, 0)).shape[:2] == (64, 96)
+    assert os.listdir(os.path.join(hires.hires_dir(scene), hires.INCOMING)) == []
+
+
+@test
+def capture_command_without_live_view():
+    scene = fresh_scene()
+    picture = dslr_picture(BLUE, width=4000, height=40)
+    scene.sm_hires.mode = 'COMMAND'
+    scene.sm_hires.command = "cp %s {file}.jpg" % picture
+    assert bpy.ops.stopmotion.capture() == {'FINISHED'}, "the DSLR alone is enough"
+    working = take.load_frame(take.frame_path(scene, scene.sm_take.frames[0]))
+    check_color(working[0, 0], BLUE, "working picture made from the DSLR picture", tolerance=6)
+    assert working.shape[1] <= hires.WORKING_WIDTH < 4000, "scaled down: %s" % (working.shape,)
+    assert take.load_frame(hires_path(scene, 0)).shape[1] == 4000, "the high-res keeps its size"
+
+
+@test
+def capture_command_raw_and_jpeg():
+    scene = fresh_scene()
+    picture = dslr_picture(GREEN)
+    scene.sm_hires.mode = 'COMMAND'
+    # camera set to RAW + JPEG: two files per shot (the fake RAW is only a file with that name)
+    scene.sm_hires.command = "sh -c 'cp %s {file}.jpg; head -c 5000 /dev/zero > {file}.cr2'" % picture
+    bpy.ops.stopmotion.capture()
+    frame = scene.sm_take.frames[0]
+    assert frame.hires.endswith(".cr2"), "the RAW file is the one kept as high-res"
+    check_color(disk_color(scene, 0), GREEN, "the JPEG gives the working picture", tolerance=6)
+    scene.sm_hires.command = "sh -c 'head -c 5000 /dev/zero > {file}.cr2'"
+    try:
+        bpy.ops.stopmotion.capture()
+    except RuntimeError as error:
+        assert "not only RAW" in str(error), str(error)
+    else:
+        raise AssertionError("RAW alone cannot give a working picture")
+    assert len(scene.sm_take.frames) == 1
+
+
+@test
+def capture_command_failures_add_no_frame():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    scene.sm_hires.mode = 'COMMAND'
+    cases = (("false", "did not take a picture"), ("true", "wrote no picture"),
+             ("program_that_does_not_exist {file}", "was not found"),
+             ("sh -c 'echo \"*** Error: No camera found. ***\" >&2; exit 1'", "No camera found"),
+             ("sleep 5", "did not finish in time"), ("", "No capture command"))
+    scene.sm_hires.timeout = 1.0
+    for command, message in cases:
+        scene.sm_hires.command = command
+        try:
+            bpy.ops.stopmotion.capture()
+        except RuntimeError as error:
+            assert message in str(error), (command, str(error))
+        else:
+            raise AssertionError("%r must fail" % command)
+    assert len(scene.sm_take.frames) == 0
+    assert hires.DEFAULT_COMMAND.startswith("gphoto2 ") and "{file}" in hires.DEFAULT_COMMAND
+
+
+@test
+def high_res_follows_reshoot_delete_and_restore():
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    scene.sm_hires.mode = 'COMMAND'
+    scene.sm_hires.command = "cp %s {file}.jpg" % dslr_picture(BLUE)
+    capture(scene, fake, RED)
+    capture(scene, fake, GREEN)
+    tk = scene.sm_take
+    directory = hires.hires_dir(scene)
+    first = tk.frames[0].hires
+    tk.cursor = 0
+    scene.sm_hires.command = "cp %s {file}.jpg" % dslr_picture(WHITE)
+    bpy.ops.stopmotion.reshoot()
+    assert tk.frames[0].hires != first and not os.path.exists(os.path.join(directory, first))
+    check_color(take.load_frame(hires_path(scene, 0))[0, 0], WHITE, "reshot high-res", tolerance=6)
+    kept = tk.frames[0].hires
+    bpy.ops.stopmotion.delete()
+    assert not os.path.exists(os.path.join(directory, kept))
+    assert os.path.exists(os.path.join(take.take_dir(scene), "deleted", "hires", kept))
+    bpy.ops.stopmotion.restore()
+    assert tk.frames[0].hires == kept and os.path.exists(os.path.join(directory, kept))
+
+
+@test
+def watching_a_directory_adds_frames():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    watched = tempfile.mkdtemp(prefix="sm_test_take_")
+    shutil.copy(dslr_picture(WHITE), os.path.join(watched, "IMG_0001.jpg"))  # from before
+    scene.sm_hires.mode = 'WATCH'
+    try:
+        bpy.ops.stopmotion.watch()
+    except RuntimeError as error:
+        assert "Pick the directory" in str(error)
+    scene.sm_hires.watch_directory = watched
+    assert bpy.ops.stopmotion.watch() == {'FINISHED'} and hires.rt.watch is not None
+    assert hires.poll_watch(scene) == 0 and hires.poll_watch(scene) == 0, "old pictures are left alone"
+
+    # the shutter is pressed on the camera: a file starts to arrive
+    fake.show(solid(RED))
+    arriving = os.path.join(watched, "IMG_0002.jpg")
+    complete = open(dslr_picture(BLUE), "rb").read()
+    with open(arriving, "wb") as handle:
+        handle.write(complete[:100])
+    assert hires.poll_watch(scene) == 0
+    with open(arriving, "wb") as handle:
+        handle.write(complete)
+    assert hires.poll_watch(scene) == 0, "still growing: wait"
+    assert hires.poll_watch(scene) == 1, "finished: becomes a frame"
+    assert hires.poll_watch(scene) == 0, "and only once"
+    tk = scene.sm_take
+    assert len(tk.frames) == 1 and disk_color(scene, 0) == RED, "working frame from the live view"
+    check_color(take.load_frame(hires_path(scene, 0))[0, 0], BLUE, "high-res copied", tolerance=6)
+    assert os.path.exists(arriving), "the camera's own file is left where it is"
+
+    # RAW + JPEG of one shot make one frame, and without live view the JPEG is the working picture
+    liveview.disconnect()
+    shutil.copy(dslr_picture(GREEN), os.path.join(watched, "IMG_0003.JPG"))
+    with open(os.path.join(watched, "IMG_0003.CR3"), "wb") as handle:
+        handle.write(b"0" * 9000)
+    hires.poll_watch(scene)
+    assert hires.poll_watch(scene) == 1
+    assert len(tk.frames) == 2 and tk.frames[1].hires.endswith(".cr3")
+    check_color(disk_color(scene, 1), GREEN, "working picture from the JPEG", tolerance=6)
+    assert hires.rt.watch["added"] == 2
+    bpy.ops.stopmotion.watch()  # pressing again stops
+    assert hires.rt.watch is None
+
+
+@test
+def export_high_res_sequence():
+    import tempfile
+    scene = fresh_scene()
+    fake = connect_fake(scene)
+    scene.sm_hires.mode = 'COMMAND'
+    for color in (RED, BLUE):
+        scene.sm_hires.command = "cp %s {file}.jpg" % dslr_picture(color)
+        capture(scene, fake, WHITE)
+    scene.sm_take.frames[0].hold = 2
+    ex = scene.sm_export
+    ex.sequence_source = 'HIRES'
+    ex.sequence_directory = tempfile.mkdtemp(prefix="sm_test_take_")
+    assert bpy.ops.stopmotion.export_sequence() == {'FINISHED'}
+    written = sorted(os.listdir(ex.sequence_directory))
+    assert written == ["frame_0001.jpg", "frame_0002.jpg", "frame_0003.jpg"], written
+    colors = [take.load_frame(os.path.join(ex.sequence_directory, name))[0, 0] for name in written]
+    for color, expected in zip(colors, (RED, RED, BLUE)):
+        check_color(color, expected, "high-res pictures in take order", tolerance=6)
+    assert take.load_frame(os.path.join(ex.sequence_directory, written[0])).shape[:2] == (64, 96)
+    scene.sm_hires.mode = 'NONE'
+    capture(scene, fake, GREEN)  # a frame without high-res
+    try:
+        bpy.ops.stopmotion.export_sequence()
+    except RuntimeError as error:
+        assert "1 of 3 frames have no high-res" in str(error), str(error)
+    else:
+        raise AssertionError("a take with gaps cannot be exported as high-res")
 
 
 V4L2_OUTPUT = """

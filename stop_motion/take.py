@@ -19,6 +19,7 @@ from . import liveview
 
 STRIP_NAME = "Stop Motion Take"
 DELETED_DIR = "deleted"
+HIRES_DIR = "hires"
 EXTENSIONS = {'PNG': ".png", 'JPEG': ".jpg"}
 # image files that can be imported; the first three are copied as they are
 IMPORT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".tga", ".exr", ".webp")
@@ -32,6 +33,8 @@ class Runtime:
     syncing = False
     sheet_syncing = False
     change_hooks = []  # functions(scene) called after the take changed
+    acquire_hook = None  # function(scene) -> (array, extra, error), set by hires.py
+    attach_hook = None  # function(scene, frame name, extra) -> high-res file name
     timelapse = None  # dict(next, captured) while a time-lapse runs
     timelapse_error = ""
 
@@ -272,12 +275,15 @@ class SMFrame(PropertyGroup):
 
     note: StringProperty(name="Note", description="Note for this frame, shown in the X-sheet "
                          "and in the view (a pose to hit, a sound, a reminder)")
+    hires: StringProperty(name="High-Res", description="File of the high resolution capture "
+                          "of this frame, in the hires directory of the take")
 
 
 class SMDeletedFrame(PropertyGroup):
     index: IntProperty()
     hold: IntProperty(default=1)
     note: StringProperty()
+    hires: StringProperty()
 
 
 class SMTake(PropertyGroup):
@@ -365,14 +371,35 @@ def natural_key(name):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
-def trash(scene, name):
-    """Move a frame file to the `deleted` directory of the take."""
+def trash(scene, name, hires=""):
+    """Move a frame file, and its high-res capture, to the `deleted` directory."""
     directory = take_dir(scene)
     source = os.path.join(directory, name)
     if os.path.exists(source):
         os.makedirs(os.path.join(directory, DELETED_DIR), exist_ok=True)
         os.replace(source, os.path.join(directory, DELETED_DIR, name))
     rt.arrays.pop(source, None)
+    if hires:
+        source = os.path.join(directory, HIRES_DIR, hires)
+        if os.path.exists(source):
+            os.makedirs(os.path.join(directory, DELETED_DIR, HIRES_DIR), exist_ok=True)
+            os.replace(source, os.path.join(directory, DELETED_DIR, HIRES_DIR, hires))
+
+
+def acquire(scene):
+    """Get the picture for a new frame. Returns (array, extra, error); `extra`
+    describes a high-res capture that goes with it, or is None."""
+    if rt.acquire_hook is not None:
+        return rt.acquire_hook(scene)
+    array, error = grab(scene)
+    return array, None, error
+
+
+def attach(scene, name, extra):
+    """Store the high-res capture that belongs to frame file `name`."""
+    if extra is None or rt.attach_hook is None:
+        return ""
+    return rt.attach_hook(scene, name, extra)
 
 
 def match_render_settings(scene, array):
@@ -390,15 +417,12 @@ def match_render_settings(scene, array):
         pass
 
 
-def capture_frame(scene):
-    """Capture a frame and add it to the end of the take. Returns an error
-    message or None."""
+def add_frame(scene, array, extra=None):
+    """Add a picture to the end of the take. Returns an error message or None."""
     take = scene.sm_take
-    array, error = grab(scene)
-    if error:
-        return error
     try:
         name = store(scene, array)
+        hires = attach(scene, name, extra)
     except (OSError, RuntimeError) as exc:
         return "Could not save the frame: %s" % exc
     if not take.frames:
@@ -408,11 +432,21 @@ def capture_frame(scene):
         frame = take.frames.add()
         frame.name = name
         frame.hold = take.default_hold
+        frame.hires = hires
     finally:
         rt.syncing = False
     sync_sequencer(scene, appended=True)
     take.cursor = len(take.frames)  # back to the live view
     return None
+
+
+def capture_frame(scene):
+    """Capture a frame and add it to the end of the take. Returns an error
+    message or None."""
+    array, extra, error = acquire(scene)
+    if error:
+        return error
+    return add_frame(scene, array, extra)
 
 
 class SM_OT_capture(Operator):
@@ -502,18 +536,19 @@ class SM_OT_reshoot(Operator):
     def execute(self, context):
         scene = context.scene
         take = scene.sm_take
-        array, error = grab(scene)
+        array, extra, error = acquire(scene)
         if error:
             self.report({'ERROR'}, error)
             return {'CANCELLED'}
         frame = take.frames[take.cursor]
-        old_name = frame.name
+        old_name, old_hires = frame.name, frame.hires
         try:
             frame.name = store(scene, array)
+            frame.hires = attach(scene, frame.name, extra)
         except (OSError, RuntimeError) as exc:
             self.report({'ERROR'}, "Could not save the frame: %s" % exc)
             return {'CANCELLED'}
-        trash(scene, old_name)
+        trash(scene, old_name, old_hires)
         sync_sequencer(scene)
         liveview.tag_redraw()
         return {'FINISHED'}
@@ -539,7 +574,8 @@ class SM_OT_delete(Operator):
         deleted.index = index
         deleted.hold = frame.hold
         deleted.note = frame.note
-        trash(scene, frame.name)
+        deleted.hires = frame.hires
+        trash(scene, frame.name, frame.hires)
         take.frames.remove(index)
         sync_sequencer(scene)
         take.cursor = len(take.frames) if live else min(index, len(take.frames))
@@ -566,6 +602,10 @@ class SM_OT_restore(Operator):
             self.report({'ERROR'}, "The deleted file no longer exists")
             return {'CANCELLED'}
         os.replace(source, os.path.join(directory, deleted.name))
+        if deleted.hires:
+            hires_source = os.path.join(directory, DELETED_DIR, HIRES_DIR, deleted.hires)
+            if os.path.exists(hires_source):
+                os.replace(hires_source, os.path.join(directory, HIRES_DIR, deleted.hires))
         index = min(deleted.index, len(take.frames))
         rt.syncing = True
         try:
@@ -573,6 +613,7 @@ class SM_OT_restore(Operator):
             frame.name = deleted.name
             frame.hold = deleted.hold
             frame.note = deleted.note
+            frame.hires = deleted.hires
             take.frames.move(len(take.frames) - 1, index)
         finally:
             rt.syncing = False
