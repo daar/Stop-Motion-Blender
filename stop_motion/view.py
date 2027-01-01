@@ -1,13 +1,15 @@
 """What the view shows: live view with onion skin, stepping through the
 captured frames, playback, toggling, plus the keypad shortcuts."""
 
+import os
 import time
 from collections import OrderedDict
 
 import blf
 import bpy
 import gpu
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+                       IntProperty, PointerProperty, StringProperty)
 from bpy.types import Operator, Panel, PropertyGroup
 from gpu_extras.batch import batch_for_shader
 
@@ -23,6 +25,7 @@ class Runtime:
     auto_toggle = False
     auto_toggle_time = 0.0
     keymaps = []
+    reference_files = None  # image paths of the reference, None: not listed yet
 
 
 rt = Runtime
@@ -48,6 +51,28 @@ class SMView(PropertyGroup):
                ('LIGHTEN', "Lights Prominent", "Keep the lighter parts, for light subjects on a dark set"),
                ('DARKEN', "Darks Prominent", "Keep the darker parts, for dark subjects on a light set")),
         update=lambda self, context: liveview.tag_redraw())
+    show_clipping: BoolProperty(
+        name="Clipping", description="Mark blown-out highlights red and crushed shadows blue, "
+        "to judge the exposure. The onion skin is off meanwhile",
+        update=lambda self, context: liveview.tag_redraw())
+    show_reference: BoolProperty(
+        name="Reference", description="Show a reference picture over the view, to line up "
+        "with an earlier shot, a drawing or a rotoscope source",
+        update=lambda self, context: liveview.tag_redraw())
+    reference_path: StringProperty(
+        name="Reference", description="An image, or a directory with an image sequence; of a "
+        "sequence the image matching the shown frame is used",
+        subtype='FILE_PATH', update=lambda self, context: reference_changed())
+    reference_opacity: FloatProperty(
+        name="Opacity", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        update=lambda self, context: liveview.tag_redraw())
+    reference_scale: FloatProperty(
+        name="Scale", default=1.0, min=0.05, soft_max=4.0,
+        update=lambda self, context: liveview.tag_redraw())
+    reference_offset: FloatVectorProperty(
+        name="Offset", description="Shift, as a fraction of the picture", size=2,
+        default=(0.0, 0.0), soft_min=-1.0, soft_max=1.0,
+        update=lambda self, context: liveview.tag_redraw())
     short_play: IntProperty(
         name="Short Play", description="Number of frames played back by short play",
         default=12, min=1, max=1000)
@@ -67,10 +92,36 @@ class SMView(PropertyGroup):
 # ------------------------------------------------------------------------
 
 def frame_texture(scene, index):
-    array = take_module.frame_array(scene, index)
+    frames = scene.sm_take.frames
+    if not 0 <= index < len(frames):
+        return None
+    return path_texture(take_module.frame_path(scene, frames[index]))
+
+
+def reference_changed():
+    rt.reference_files = None
+    liveview.tag_redraw()
+
+
+def reference_files(scene):
+    """The image files of the reference: one image, or a sorted sequence."""
+    if rt.reference_files is None:
+        path = take_module.resolve_path(scene.sm_view.reference_path)
+        files = []
+        if os.path.isdir(path):
+            files = [os.path.join(path, name)
+                     for name in sorted(os.listdir(path), key=take_module.natural_key)
+                     if os.path.splitext(name)[1].lower() in take_module.IMPORT_EXTENSIONS]
+        elif os.path.isfile(path):
+            files = [path]
+        rt.reference_files = files
+    return rt.reference_files
+
+
+def path_texture(path):
+    array = take_module.path_array(path)
     if array is None:
         return None
-    path = take_module.frame_path(scene, scene.sm_take.frames[index])
     cached = rt.textures.get(path)
     if cached is None or cached[0] != id(array):
         cached = (id(array), liveview.make_texture(array))
@@ -79,6 +130,28 @@ def frame_texture(scene, index):
             rt.textures.popitem(last=False)
     rt.textures.move_to_end(path)
     return cached[1]
+
+
+def draw_reference(scene, rect, index):
+    view = scene.sm_view
+    files = reference_files(scene)
+    if not files or view.reference_opacity <= 0.0:
+        return
+    texture = path_texture(files[min(index, len(files) - 1)])
+    if texture is None:
+        return
+    x0, y0, x1, y1 = rect
+    width, height = x1 - x0, y1 - y0
+    # keep the proportions of the reference, fitted to the height of the picture
+    image = bpy.data.images.get(liveview.IMAGE_NAME)
+    picture_aspect = image.size[0] / max(1, image.size[1]) if image else 1.0
+    reference_aspect = texture.width / max(1, texture.height)
+    half_h = height * view.reference_scale / 2
+    half_w = half_h * reference_aspect / picture_aspect * (width / height)
+    cx = (x0 + x1) / 2 + view.reference_offset[0] * width
+    cy = (y0 + y1) / 2 + view.reference_offset[1] * height
+    liveview.draw_texture(texture, (cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+                          min(view.reference_opacity, 0.999))
 
 
 def get_blend_shader():
@@ -149,6 +222,9 @@ def compose(context, rect):
     if base is None:
         return False
 
+    if view.show_clipping:
+        onion = False
+
     # and the frames before it shown through it
     if not onion or base_index == 0:
         liveview.draw_texture(base, rect)
@@ -165,6 +241,8 @@ def compose(context, rect):
             liveview.draw_texture(base, rect)
         else:
             draw_blend(base, previous, rect, view.blend_mode, view.onion_opacity)
+    if view.show_reference and not view.show_clipping:
+        draw_reference(scene, rect, base_index)
     return True
 
 
@@ -438,6 +516,15 @@ class SM_PT_animation(Panel):
         sub.active = view.blend_mode == 'MIX'
         sub.prop(view, "onion_frames")
         col.prop(view, "onion_on_frames")
+        col.prop(view, "show_clipping")
+        col = layout.column()
+        col.prop(view, "show_reference")
+        sub = col.column()
+        sub.active = view.show_reference
+        sub.prop(view, "reference_path", text="File")
+        sub.prop(view, "reference_opacity", slider=True)
+        sub.prop(view, "reference_scale")
+        sub.prop(view, "reference_offset")
         col = layout.column(heading="Playback")
         col.prop(view, "short_play")
         col.prop(view, "loop")
@@ -496,6 +583,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.sm_view = PointerProperty(type=SMView)
     liveview.rt.compose = compose
+    liveview.rt.show_clipping = lambda context: context.scene.sm_view.show_clipping
     liveview.rt.overlays.append(draw_hud)
     register_keymap()
 
@@ -504,6 +592,8 @@ def unregister():
     unregister_keymap()
     stop_playback()
     liveview.rt.compose = None
+    liveview.rt.show_clipping = None
+    rt.reference_files = None
     liveview.rt.overlays.remove(draw_hud)
     rt.textures.clear()
     rt.blend_shader = None

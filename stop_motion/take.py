@@ -98,17 +98,20 @@ def cache_put(path, array):
         used -= old.nbytes
 
 
-def frame_array(scene, index):
-    """Decoded frame `index`, or None when it still has to be loaded (it is
+def path_array(path):
+    """Decoded image at `path`, or None when it still has to be loaded (it is
     then loaded shortly after, followed by a redraw)."""
-    frames = scene.sm_take.frames
-    if not 0 <= index < len(frames):
-        return None
-    path = frame_path(scene, frames[index])
     array = rt.arrays.get(path)
     if array is None:
         rt.pending.add(path)  # picked up by the load_pending timer
     return array
+
+
+def frame_array(scene, index):
+    frames = scene.sm_take.frames
+    if not 0 <= index < len(frames):
+        return None
+    return path_array(frame_path(scene, frames[index]))
 
 
 def load_pending():

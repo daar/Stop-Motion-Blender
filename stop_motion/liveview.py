@@ -31,6 +31,7 @@ class Runtime:
     enum_cache = {}  # keeps python references to the dynamic enum strings
     compose = None  # function(context, rect) drawing the picture, set by view.py
     overlays = []  # functions(context, rect) drawn on top of the picture
+    show_clipping = None  # function(context) -> bool, set by view.py
     connect_hooks = []  # functions(context) called after a camera was connected
 
 
@@ -210,6 +211,7 @@ def get_shader():
         info.push_constant('MAT4', "ModelViewProjectionMatrix")
         info.push_constant('FLOAT', "alpha")
         info.push_constant('INT', "toLinear")
+        info.push_constant('INT', "clipping")
         info.sampler(0, 'FLOAT_2D', "image")
         info.vertex_in(0, 'VEC2', "pos")
         info.vertex_in(1, 'VEC2', "uv")
@@ -225,6 +227,10 @@ def get_shader():
         info.fragment_source(
             "void main() {"
             "  vec3 c = texture(image, uvInterp).rgb;"
+            "  if (clipping != 0) {"
+            "    if (max(c.r, max(c.g, c.b)) >= 0.996) { c = vec3(1.0, 0.0, 0.0); }"
+            "    else if (max(c.r, max(c.g, c.b)) <= 0.008) { c = vec3(0.0, 0.25, 1.0); }"
+            "  }"
             "  if (toLinear != 0) {"
             "    c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));"
             "  }"
@@ -242,7 +248,7 @@ def view_rect(context):
     return x0, y0, x1, y1
 
 
-def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False):
+def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False, clipping=False):
     """Draw a texture in `rect`. Frames are stored top row first, so they are
     drawn flipped; `to_linear` converts sRGB values to the linear colours the
     Image Editor expects."""
@@ -259,6 +265,7 @@ def draw_texture(texture, rect, alpha=1.0, flip=True, to_linear=False):
                          gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix())
     shader.uniform_float("alpha", alpha)
     shader.uniform_int("toLinear", 1 if to_linear else 0)
+    shader.uniform_int("clipping", 1 if clipping else 0)
     shader.uniform_sampler("image", texture)
     batch.draw(shader)
     gpu.state.blend_set('NONE')
@@ -327,7 +334,8 @@ def draw():
     # previous picture stays, which avoids flicker
     rt.picture_valid = rt.picture_valid or drawn
     if rt.picture_valid:
-        draw_texture(offscreen.texture_color, rect, flip=False, to_linear=True)
+        draw_texture(offscreen.texture_color, rect, flip=False, to_linear=True,
+                     clipping=rt.show_clipping(context) if rt.show_clipping else False)
     for overlay in rt.overlays:
         overlay(context, rect)
 

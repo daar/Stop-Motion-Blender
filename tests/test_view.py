@@ -552,6 +552,86 @@ def timelapse_stops_on_request_and_on_camera_loss():
     assert take.rt.timelapse is None and "Connect the camera" in take.rt.timelapse_error
 
 
+@test
+def clipping_view_marks_bad_exposure():
+    scene, fake = start(halves((255, 255, 255), (0, 0, 0)))
+    v = scene.sm_view
+    upper, lower = look((UPPER, LOWER))
+    check_color(upper, (255, 255, 255), "clipping off: white stays white")
+    v.show_clipping = True
+    upper, lower = look((UPPER, LOWER))
+    check_color(upper, (255, 0, 0), "blown-out highlights are red")
+    check_color(lower, (0, 64, 255), "crushed shadows are blue", tolerance=3)
+    fake.show(halves((255, 120, 40), (120, 120, 120)))
+    upper, lower = look((UPPER, LOWER))
+    check_color(upper, (255, 0, 0), "one blown-out channel counts")
+    check_color(lower, (120, 120, 120), "well exposed parts are left alone")
+    capture(fake, (250, 250, 250))
+    fake.show(solid((100, 100, 100)))
+    v.onion_opacity = 0.5
+    check_color(look()[0], (100, 100, 100), "the onion skin is off while judging exposure")
+
+
+def reference_image(color, name="reference.png", directory=None):
+    import tempfile
+    directory = directory or tempfile.mkdtemp(prefix="sm_test_take_")
+    path = os.path.join(directory, name)
+    take.save_frame(solid(color), path, 'PNG', 95)
+    return path
+
+
+@test
+def reference_image_over_the_view():
+    scene, fake = start(solid(RED))
+    v = scene.sm_view
+    v.reference_path = reference_image(BLUE)
+    check_color(look()[0], RED, "reference off by default")
+    v.show_reference = True
+    look()
+    yield 0.2  # decoded on demand
+    check_color(look()[0], mix(RED, BLUE, 0.5), "reference at half opacity")
+    v.reference_opacity = 0.25
+    check_color(look()[0], mix(RED, BLUE, 0.25), "reference at a quarter")
+    v.reference_opacity = 1.0
+    v.reference_scale = 0.5
+    center, corner = look((CENTER, (0.1, 0.1)))
+    check_color(center, BLUE, "scaled down: still covers the centre", tolerance=3)
+    check_color(corner, RED, "scaled down: the corner is free")
+    v.reference_offset = (0.5, 0.0)
+    center, right = look(((0.2, 0.5), (0.9, 0.5)))
+    check_color(center, RED, "moved right: the left is free")
+    check_color(right, BLUE, "moved right", tolerance=3)
+    v.reference_path = "/does/not/exist.png"
+    check_color(look()[0], RED, "a missing reference shows nothing")
+
+
+@test
+def reference_sequence_follows_the_frames():
+    import tempfile
+    scene, fake = start()
+    for color in ((0, 0, 0), (0, 0, 0), (0, 0, 0)):
+        capture(fake, color)
+    directory = tempfile.mkdtemp(prefix="sm_test_take_")
+    for index, color in enumerate((RED, GREEN)):
+        reference_image(color, "roto_%02d.png" % (index + 1), directory)
+    v = scene.sm_view
+    v.reference_path = directory
+    v.reference_opacity = 1.0
+    v.show_reference = True
+    v.onion_opacity = 0.0
+    fake.show(solid((0, 0, 0)))
+    expected = (RED, GREEN, GREEN, GREEN)  # the last image stays when the sequence is shorter
+    for cursor in range(4):
+        scene.sm_take.cursor = cursor
+        look()
+        yield 0.15
+        check_color(look()[0], expected[cursor], "reference for frame %d" % (cursor + 1), tolerance=3)
+    with override():
+        bpy.ops.stopmotion.capture()
+    saved = take.load_frame(take.frame_path(scene, scene.sm_take.frames[3]))
+    assert (saved[..., :3] == 0).all(), "the reference is never captured"
+
+
 WHITE = (255, 255, 255)
 
 
